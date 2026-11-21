@@ -4,13 +4,16 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.hash.Hashing;
 import com.xgen.mongot.index.definition.quantization.VectorAutoEmbedQuantization;
 import com.xgen.mongot.util.Check;
+import com.xgen.mongot.util.SecretsParser;
 import com.xgen.mongot.util.bson.parser.BsonDocumentBuilder;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import com.xgen.mongot.util.bson.parser.DocumentEncodable;
 import com.xgen.mongot.util.bson.parser.DocumentParser;
 import com.xgen.mongot.util.bson.parser.Field;
 import com.xgen.mongot.util.bson.parser.Value;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -1169,6 +1172,42 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
   }
 
   /**
+   * Reads a secret given either inline or as a path to a file (read with {@link
+   * SecretsParser#readSecretFile}, which requires owner-only permissions). Setting both is an
+   * error, so the catalog can reference keys kept outside it.
+   */
+  private static Optional<String> resolveSecret(
+      DocumentParser parser, Field.Optional<String> inlineField, Field.Optional<String> fileField)
+      throws BsonParseException {
+    Optional<String> inline = parser.getField(inlineField).unwrap();
+    Optional<String> file = parser.getField(fileField).unwrap();
+    if (file.isEmpty()) {
+      return inline;
+    }
+    if (inline.isPresent()) {
+      return parser
+          .getContext()
+          .handleSemanticError(
+              String.format(
+                  "only one of %s and %s may be set", inlineField.getName(), fileField.getName()));
+    }
+    try {
+      String secret = SecretsParser.readSecretFile(Path.of(file.get()));
+      if (secret.isBlank()) {
+        return parser
+            .getContext()
+            .handleSemanticError(String.format("%s %s is empty", fileField.getName(), file.get()));
+      }
+      return Optional.of(secret);
+    } catch (IOException | IllegalArgumentException e) {
+      return parser
+          .getContext()
+          .handleSemanticError(
+              String.format("cannot read %s: %s", fileField.getName(), e.getMessage()));
+    }
+  }
+
+  /**
    * Credentials for {@link EmbeddingProvider#OPENAI_COMPATIBLE}. API key is optional: local engines
    * (Ollama, vLLM, TEI) need none; cloud endpoints send it as {@code Authorization: Bearer <key>}.
    *
@@ -1191,7 +1230,7 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
     public static OpenAiEmbeddingCredentials fromBson(DocumentParser parser)
         throws BsonParseException {
       return new OpenAiEmbeddingCredentials(
-          parser.getField(Fields.API_KEY).unwrap(),
+          resolveSecret(parser, Fields.API_KEY, Fields.API_KEY_FILE),
           parser.getField(Fields.AUTH_HEADER_NAME).unwrap());
     }
 
@@ -1229,6 +1268,9 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
     public static class Fields {
       static final Field.Optional<String> API_KEY =
           Field.builder("apiKey").stringField().optional().noDefault();
+      // path to an owner-only file holding the key; alternative to inline apiKey
+      static final Field.Optional<String> API_KEY_FILE =
+          Field.builder("apiKeyFile").stringField().optional().noDefault();
       // default "Authorization" at the client; set "api-key" for Azure OpenAI
       static final Field.Optional<String> AUTH_HEADER_NAME =
           Field.builder("authHeaderName").stringField().optional().noDefault();
@@ -1268,7 +1310,8 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
 
     public static HuggingFaceEmbeddingCredentials fromBson(DocumentParser parser)
         throws BsonParseException {
-      return new HuggingFaceEmbeddingCredentials(parser.getField(Fields.API_TOKEN).unwrap());
+      return new HuggingFaceEmbeddingCredentials(
+          resolveSecret(parser, Fields.API_TOKEN, Fields.API_TOKEN_FILE));
     }
 
     /** True when a non-blank token is configured. */
@@ -1303,6 +1346,9 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
     public static class Fields {
       static final Field.Optional<String> API_TOKEN =
           Field.builder("apiToken").stringField().optional().noDefault();
+      // path to an owner-only file holding the token; alternative to inline apiToken
+      static final Field.Optional<String> API_TOKEN_FILE =
+          Field.builder("apiTokenFile").stringField().optional().noDefault();
     }
 
     @Override

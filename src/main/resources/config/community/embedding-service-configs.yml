@@ -78,7 +78,10 @@ configs:
   # its own URL); the global `providerEndpoint` in the community embedding config
   # applies to VOYAGE models only and does NOT affect these entries.
   #
-  # - No API key is sent unless `credentials.apiKey` is set (keyless local).
+  # - No API key is sent unless `credentials.apiKey` or `credentials.apiKeyFile` is
+  #   set (keyless local). Prefer apiKeyFile: a path to a file holding only the key,
+  #   readable by its owner only (chmod 600), so the key stays out of this catalog.
+  #   apiKey and apiKeyFile are mutually exclusive.
   # - Day-1 returns float vectors only.
   # - `outputDimensions` MUST match the model's native dimension: it sizes the
   #   auto-embed index (numDimensions). It is NOT forwarded as the OpenAI
@@ -163,7 +166,7 @@ configs:
   #       maxRetryWaitMs: 10000
   #       jitter: 0.1
   #     credentials:
-  #       apiKey: "<your-azure-openai-api-key>"
+  #       apiKeyFile: /etc/mongot/secrets/azure-openai-key   # chmod 600; or inline apiKey: "<key>"
   #       authHeaderName: api-key
 
   # ---------------------------------------------------------------------------
@@ -172,7 +175,7 @@ configs:
   #
   # Uncomment and set your Hugging Face access token to enable. It is left
   # disabled by default because the hosted API rejects requests without a token;
-  # an HUGGINGFACE_INFERENCE entry with no apiToken (and no providerEndpoint) is
+  # an HUGGINGFACE_INFERENCE entry with no apiToken/apiTokenFile (and no providerEndpoint) is
   # skipped at startup with a warning.
   #
   # Requests go to the hf-inference feature-extraction pipeline:
@@ -209,4 +212,4 @@ configs:
   #       maxRetryWaitMs: 30000
   #       jitter: 0.1
   #     credentials:
-  #       apiToken: "<your-hugging-face-access-token>"
+  #       apiTokenFile: /etc/mongot/secrets/hf-token   # chmod 600; or inline apiToken: "<token>"

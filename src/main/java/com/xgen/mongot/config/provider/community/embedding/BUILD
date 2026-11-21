@@ -14,6 +14,7 @@ java_library(
         "//src/main/java/com/xgen/mongot/config/provider/community/parser",
         "//src/main/java/com/xgen/mongot/embedding/providers/configs",
         "//src/main/java/com/xgen/mongot/index/definition",
+        "//src/main/java/com/xgen/mongot/util",
         "//src/main/java/com/xgen/mongot/util/bson",
         "//src/main/java/com/xgen/mongot/util/bson/parser",
         "@maven//:com_google_errorprone_error_prone_annotations",

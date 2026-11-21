@@ -86,7 +86,7 @@ configs:
         maxRetryWaitMs: 30000
         jitter: 0.1
       credentials:
-        apiToken: "<your-hugging-face-access-token>"
+        apiTokenFile: /etc/mongot/secrets/hf-token  # or inline apiToken: "<token>"
 ```
 
 Restart mongot after editing the catalog. A `HUGGINGFACE_INFERENCE` entry without a custom
@@ -108,7 +108,8 @@ embedding model` warning; the other models still load.
 | `modelConfig.normalize` | no | Sent only when set; otherwise the server's default applies (TEI normalizes by default). |
 | `modelConfig.queryPrefix` / `documentPrefix` | no | Prepended to query-time and indexing-time inputs respectively, for asymmetric models (e.g. e5: `"query: "` / `"passage: "`). The separator is part of the value. |
 | `modelConfig.quantization` | no | Only `float` is supported. |
-| `credentials.apiToken` | yes for the hosted API | Hugging Face access token, sent as `Authorization: Bearer <token>`. |
+| `credentials.apiToken` | yes for the hosted API (or `apiTokenFile`) | Hugging Face access token, sent as `Authorization: Bearer <token>`. |
+| `credentials.apiTokenFile` | no | Path to a file holding only the token, readable by its owner only (`chmod 600`); keeps the token out of the catalog. Mutually exclusive with `apiToken`. |
 | `providerEndpoint` | no | Replaces the router URL verbatim (see below). |
 
 Per-workload overrides (`query`, `collectionScan`, `changeStream`) accept `modelConfig`
@@ -151,7 +152,8 @@ models only and does not affect these entries.
 
 | Symptom | Cause and fix |
 | --- | --- |
-| `Skipping Hugging Face embedding model '…': no credentials.apiToken configured` (startup) | The catalog entry has no token. Add `credentials.apiToken`. |
+| `Skipping Hugging Face embedding model '…': no credentials.apiToken or credentials.apiTokenFile configured` (startup) | The catalog entry has no token. Add `credentials.apiTokenFile` (or `credentials.apiToken`). |
+| `Skipping embedding model '…': cannot read secret file …` / `secret file … is empty` (startup) | The `apiKeyFile`/`apiTokenFile` is missing, readable by group/others, or empty. Fix the file (`chmod 600`, owned by the mongot user); other models still load. |
 | `Authentication failed (HTTP 401/403)` | Missing, invalid, or under-privileged token. Use a fine-grained token with "Make calls to Inference Providers". |
 | `Payment required (HTTP 402)` | Usually means the monthly Inference Providers credits are exhausted. |
 | `Got client error (HTTP 404)` | `hf-inference` doesn't serve that model for feature extraction, or `modelId` has the wrong case or organization prefix. |

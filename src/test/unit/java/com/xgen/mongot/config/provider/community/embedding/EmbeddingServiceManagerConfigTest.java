@@ -19,6 +19,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -182,33 +183,13 @@ public class EmbeddingServiceManagerConfigTest {
 
   @Test
   public void loadEmbeddingServiceConfig_azureOpenAiExample_parsesEndToEnd() throws Exception {
-    // Mirrors the shipped catalog's commented Azure example verbatim (uncommented) -- see
-    // src/main/resources/config/community/embedding-service-configs.yml. Keep these two in sync:
-    // if you edit one, edit the other. It's a separate copy rather than a read of the real
-    // resource because loadEmbeddingServiceConfig_withValidCredentials_returnsConfig asserts an
-    // exact Map.of of catalog models, which uncommenting the shipped block would break.
+    // the shipped Azure example, uncommented, with its apiKeyFile pointed at a real owner-only file
+    Path keyFile = Files.createTempFile("azure-openai-key", "");
+    Files.writeString(keyFile, "test-azure-key\n", StandardCharsets.UTF_8);
+    Files.setPosixFilePermissions(keyFile, PosixFilePermissions.fromString("rw-------"));
     String catalog =
-        """
-        configs:
-          - modelName: text-embedding-3-small
-            embeddingProvider: OPENAI_COMPATIBLE
-            config:
-              providerEndpoint: https://my-resource.openai.azure.com/openai/deployments/text-embedding-3-small/embeddings?api-version=2024-02-01
-              modelConfig:
-                batchSize: 96
-                batchTokenLimit: 120000
-                outputDimensions: 1536
-                quantization: float
-                forwardDimensions: true
-              errorHandlingConfig:
-                maxRetries: 10
-                initialRetryWaitMs: 200
-                maxRetryWaitMs: 10000
-                jitter: 0.1
-              credentials:
-                apiKey: "test-azure-key"
-                authHeaderName: api-key
-        """;
+        shippedExample("text-embedding-3-small")
+            .replace(SHIPPED_AZURE_KEY_FILE, keyFile.toString());
     Path catalogFile = Files.createTempFile("embedding-service-configs-azure", ".yml");
     try {
       Files.writeString(catalogFile, catalog, StandardCharsets.UTF_8);
@@ -245,21 +226,30 @@ public class EmbeddingServiceManagerConfigTest {
           (OpenAiEmbeddingCredentials) azureConfig.embeddingConfig.credentialsBase;
       assertEquals(Optional.of("api-key"), creds.authHeaderName);
       // Load-bearing: every other OPENAI_COMPATIBLE entry in the shipped catalog is keyless
-      // (credentials: {}), so nothing else in this suite proves a catalog-supplied apiKey
-      // actually survives parsing for this provider. If this comes back empty, that's an
-      // in-scope bug, not a test mistake.
+      // (credentials: {}), so nothing else in this suite proves a catalog-supplied apiKeyFile
+      // survives _provider tagging and parsing and becomes the key the client sends. If this
+      // comes back empty, that's an in-scope bug, not a test mistake.
       assertEquals(Optional.of("test-azure-key"), creds.apiKey);
     } finally {
       Files.deleteIfExists(catalogFile);
+      Files.deleteIfExists(keyFile);
     }
   }
 
-  /**
-   * Uncomments the shipped catalog's Hugging Face example, so this test can't drift from the
-   * template users copy. The block starts at its {@code # - modelName:} line and runs while lines
-   * stay commented.
-   */
+  private static final String SHIPPED_HF_TOKEN_FILE = "/etc/mongot/secrets/hf-token";
+  private static final String SHIPPED_AZURE_KEY_FILE = "/etc/mongot/secrets/azure-openai-key";
+
   private static String shippedHuggingFaceExample() throws Exception {
+    return shippedExample("bge-small-en-v1.5");
+  }
+
+  /**
+   * Uncomments one of the shipped catalog's commented example models, so tests can't drift from the
+   * template users copy. The block starts at its {@code # - modelName:} line and runs while lines
+   * stay commented. Reading just that block (not the whole resource) keeps the other shipped models
+   * out of the catalog under test.
+   */
+  private static String shippedExample(String modelName) throws Exception {
     String catalog;
     try (InputStream in =
         EmbeddingServiceManagerConfigTest.class
@@ -269,8 +259,8 @@ public class EmbeddingServiceManagerConfigTest {
       catalog = new String(in.readAllBytes(), StandardCharsets.UTF_8);
     }
     List<String> lines = List.of(catalog.split("\n"));
-    int start = lines.indexOf("  # - modelName: bge-small-en-v1.5");
-    assertTrue("Hugging Face example block not found in the shipped catalog", start >= 0);
+    int start = lines.indexOf("  # - modelName: " + modelName);
+    assertTrue(modelName + " example block not found in the shipped catalog", start >= 0);
     List<String> block = new ArrayList<>();
     for (String line : lines.subList(start, lines.size())) {
       if (!line.startsWith("  # ")) {
@@ -296,11 +286,19 @@ public class EmbeddingServiceManagerConfigTest {
   @Test
   public void loadEmbeddingServiceConfig_huggingFaceShippedExample_parsesEndToEnd()
       throws Exception {
+    // the shipped example reads the token from a file; point it at a real owner-only one
+    Path tokenFile = Files.createTempFile("hf-token", "");
+    Files.writeString(tokenFile, "hf_test_token\n", StandardCharsets.UTF_8);
+    Files.setPosixFilePermissions(tokenFile, PosixFilePermissions.fromString("rw-------"));
     String catalog =
-        shippedHuggingFaceExample()
-            .replace("\"<your-hugging-face-access-token>\"", "\"hf_test_token\"");
+        shippedHuggingFaceExample().replace(SHIPPED_HF_TOKEN_FILE, tokenFile.toString());
 
-    Optional<EmbeddingServiceManagerConfig> result = loadCatalog(catalog);
+    Optional<EmbeddingServiceManagerConfig> result;
+    try {
+      result = loadCatalog(catalog);
+    } finally {
+      Files.deleteIfExists(tokenFile);
+    }
 
     assertTrue("Expected the Hugging Face catalog example to load", result.isPresent());
     assertEquals(1, result.get().configs().size());
@@ -322,10 +320,93 @@ public class EmbeddingServiceManagerConfigTest {
   }
 
   @Test
+  public void loadEmbeddingServiceConfig_badSecretFile_skipsOnlyThatModel() throws Exception {
+    Path worldReadable = Files.createTempFile("hf-token", "");
+    Files.writeString(worldReadable, "hf_test_token\n", StandardCharsets.UTF_8);
+    Files.setPosixFilePermissions(worldReadable, PosixFilePermissions.fromString("rw-r--r--"));
+    Path empty = Files.createTempFile("openai-key", "");
+    Files.setPosixFilePermissions(empty, PosixFilePermissions.fromString("rw-------"));
+    String catalog =
+        shippedHuggingFaceExample().replace(SHIPPED_HF_TOKEN_FILE, worldReadable.toString())
+            + """
+              - modelName: empty-key-file
+                embeddingProvider: OPENAI_COMPATIBLE
+                config:
+                  providerEndpoint: https://api.openai.com/v1/embeddings
+                  modelConfig:
+                    outputDimensions: 1536
+                  errorHandlingConfig:
+                    maxRetries: 10
+                    initialRetryWaitMs: 200
+                    maxRetryWaitMs: 10000
+                    jitter: 0.1
+                  query:
+                    credentials:
+                      apiKeyFile: %1$s
+              - modelName: empty-tenant-key-file
+                embeddingProvider: OPENAI_COMPATIBLE
+                config:
+                  providerEndpoint: https://api.openai.com/v1/embeddings
+                  modelConfig:
+                    outputDimensions: 1536
+                  errorHandlingConfig:
+                    maxRetries: 10
+                    initialRetryWaitMs: 200
+                    maxRetryWaitMs: 10000
+                    jitter: 0.1
+                  credentials: {}
+                  collectionScan:
+                    tenantCredentials:
+                      apiKeyFile: %1$s
+              - modelName: wrong-name-file-ignored
+                embeddingProvider: OPENAI_COMPATIBLE
+                config:
+                  providerEndpoint: http://localhost:11434/v1/embeddings
+                  modelConfig:
+                    outputDimensions: 768
+                  errorHandlingConfig:
+                    maxRetries: 10
+                    initialRetryWaitMs: 200
+                    maxRetryWaitMs: 10000
+                    jitter: 0.1
+                  credentials:
+                    apiTokenFile: %1$s
+              - modelName: bge-m3
+                embeddingProvider: OPENAI_COMPATIBLE
+                config:
+                  providerEndpoint: http://localhost:11434/v1/embeddings
+                  modelConfig:
+                    outputDimensions: 1024
+                  errorHandlingConfig:
+                    maxRetries: 10
+                    initialRetryWaitMs: 200
+                    maxRetryWaitMs: 10000
+                    jitter: 0.1
+                  credentials: {}
+            """
+                .formatted(empty);
+
+    Optional<EmbeddingServiceManagerConfig> result;
+    try {
+      result = loadCatalog(catalog);
+    } finally {
+      Files.deleteIfExists(worldReadable);
+      Files.deleteIfExists(empty);
+    }
+
+    assertTrue("a bad secret file must not fail the whole catalog", result.isPresent());
+    // OPENAI_COMPATIBLE ignores apiTokenFile, so a bad one there doesn't skip the model
+    assertEquals(
+        List.of("wrong-name-file-ignored", "bge-m3"),
+        result.get().configs().stream().map(c -> c.modelName).toList());
+  }
+
+  @Test
   public void loadEmbeddingServiceConfig_huggingFaceWithoutToken_skippedOthersKept()
       throws Exception {
     String catalog =
-        shippedHuggingFaceExample().replace("\"<your-hugging-face-access-token>\"", "\"\"")
+        shippedHuggingFaceExample()
+                .replace("apiTokenFile: " + SHIPPED_HF_TOKEN_FILE, "apiToken: \"\"")
             + """
               - modelName: bge-m3
                 embeddingProvider: OPENAI_COMPATIBLE
@@ -628,6 +709,54 @@ public class EmbeddingServiceManagerConfigTest {
       assertEquals(Optional.of("api-key"), changeStreamCreds.authHeaderName);
     } finally {
       Files.deleteIfExists(catalogFile);
+    }
+  }
+
+  @Test
+  public void loadEmbeddingServiceConfig_inlineKeyAndKeyFile_failsClosedNamingModel()
+      throws Exception {
+    // contradictory config is invalid config: the whole catalog fails, but the error must say
+    // which model, since each entry is parsed from its own root
+    Path keyFile = Files.createTempFile("openai-key", "");
+    Files.writeString(keyFile, "sk-from-file\n", StandardCharsets.UTF_8);
+    Files.setPosixFilePermissions(keyFile, PosixFilePermissions.fromString("rw-------"));
+    ListAppender<ILoggingEvent> listAppender = new ListAppender<>();
+    listAppender.start();
+    CONFIG_LOGGER.addAppender(listAppender);
+    try {
+      Optional<EmbeddingServiceManagerConfig> result =
+          loadCatalog(
+              """
+              configs:
+                - modelName: both-keys
+                  embeddingProvider: OPENAI_COMPATIBLE
+                  config:
+                    providerEndpoint: https://api.openai.com/v1/embeddings
+                    modelConfig:
+                      outputDimensions: 1536
+                    errorHandlingConfig:
+                      maxRetries: 10
+                      initialRetryWaitMs: 200
+                      maxRetryWaitMs: 10000
+                      jitter: 0.1
+                    credentials:
+                      apiKey: sk-inline
+                      apiKeyFile: %s
+              """
+                  .formatted(keyFile));
+
+      assertTrue(result.isEmpty());
+      String error =
+          listAppender.list.stream()
+              .filter(event -> event.getLevel() == Level.ERROR)
+              .map(event -> event.getThrowableProxy().getMessage())
+              .findFirst()
+              .orElseThrow();
+      assertTrue(error, error.contains("embedding model 'both-keys'"));
+      assertTrue(error, error.contains("only one of apiKey and apiKeyFile may be set"));
+    } finally {
+      CONFIG_LOGGER.detachAppender(listAppender);
+      Files.deleteIfExists(keyFile);
     }
   }
 
