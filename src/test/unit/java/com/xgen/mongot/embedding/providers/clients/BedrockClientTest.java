@@ -3,6 +3,7 @@ package com.xgen.mongot.embedding.providers.clients;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -14,6 +15,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import com.sun.net.httpserver.Headers;
+import com.sun.net.httpserver.HttpServer;
 import com.xgen.mongot.embedding.EmbeddingRequestContext;
 import com.xgen.mongot.embedding.VectorOrError;
 import com.xgen.mongot.embedding.exceptions.EmbeddingProviderNonTransientException;
@@ -34,7 +37,9 @@ import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.ConnectException;
+import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpHeaders;
@@ -43,6 +48,8 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
@@ -55,6 +62,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
@@ -73,6 +81,7 @@ import org.mockito.ArgumentCaptor;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
+import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 
 public class BedrockClientTest {
@@ -1160,6 +1169,48 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_defaultChain_picksUpRewrittenCredentialsFile() throws Exception {
+    // the SDK rereads the credentials file on every lookup, so rotated keys need no restart
+    Path file = Files.createTempFile("credentials", "");
+    String previous = System.getProperty("aws.sharedCredentialsFile");
+    System.setProperty("aws.sharedCredentialsFile", file.toString());
+    try {
+      Files.writeString(
+          file, "[default]\naws_access_key_id = AKIAOLD\naws_secret_access_key = old-secret\n");
+      BedrockClient client =
+          newClient(
+              bedrockModel(
+                  defaultModelConfig(),
+                  BedrockEmbeddingCredentials.defaultChain(),
+                  Optional.empty()),
+              () -> DefaultCredentialsProvider.builder().build(),
+              BedrockClientTest::noDefaultRegion,
+              new SimpleMeterRegistry());
+      HttpClient http = httpClientReturning(ok());
+      BedrockClient.injectHttpClient(client, http);
+
+      client.embed(List.of("one"), context(DIMS));
+      Files.writeString(
+          file, "[default]\naws_access_key_id = AKIANEW\naws_secret_access_key = new-secret\n");
+      client.embed(List.of("two"), context(DIMS));
+
+      List<HttpRequest> requests = captureRequests(http, 2);
+      String first = header(requests.get(0), "Authorization");
+      assertTrue(first, first.contains("Credential=AKIAOLD/"));
+      String second = header(requests.get(1), "Authorization");
+      assertTrue(second, second.contains("Credential=AKIANEW/"));
+      assertSignatureValid(requests.get(1), "new-secret", "us-east-1");
+    } finally {
+      if (previous == null) {
+        System.clearProperty("aws.sharedCredentialsFile");
+      } else {
+        System.setProperty("aws.sharedCredentialsFile", previous);
+      }
+      Files.delete(file);
+    }
+  }
+
+  @Test
   public void embed_expiredToken_catalogSessionToken_nonTransient() throws Exception {
     // nothing renews a token written in the catalog, so retrying would never end
     BedrockClient client = newClient(bedrockModel(sessionKeys()));
@@ -1575,6 +1626,207 @@ public class BedrockClientTest {
 
   // ---- helpers ----
 
+  // ---- workload overrides ----
+
+  @Test
+  public void embed_collectionScanOverride_usedByIndexingClientOnly() throws Exception {
+    // indexing may use its own region and credentials, e.g. a quota apart from queries
+    BedrockModelConfig indexingModel =
+        new BedrockModelConfig(
+            Optional.empty(),
+            Optional.of("eu-west-1"),
+            Optional.empty(),
+            Optional.of(2),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty());
+    EmbeddingServiceConfig.WorkloadParams collectionScan =
+        new EmbeddingServiceConfig.WorkloadParams(
+            Optional.of(indexingModel),
+            Optional.empty(),
+            Optional.of(apiKey(API_KEY)),
+            Optional.empty());
+    EmbeddingModelConfig model =
+        EmbeddingModelConfig.create(
+            "titan-embed-text-v2",
+            EmbeddingProvider.AWS_BEDROCK,
+            new EmbeddingServiceConfig.EmbeddingConfig(
+                Optional.empty(),
+                defaultModelConfig(),
+                RETRY_CONFIG,
+                staticKeys(),
+                Optional.empty(),
+                Optional.of(collectionScan),
+                Optional.empty(),
+                Optional.empty(),
+                true,
+                Optional.empty()));
+    BedrockModelConfig merged = (BedrockModelConfig) model.collectionScan().modelConfig();
+    // fields the override leaves out come from the base config
+    assertEquals(Optional.of(MODEL_ID), merged.modelId);
+    assertEquals(DIMS, merged.getOutputDimensions());
+    assertEquals(2, merged.getBatchSize());
+
+    BedrockClient indexing =
+        new BedrockClient(
+            model,
+            ServiceTier.COLLECTION_SCAN,
+            model.collectionScan(),
+            new MetricsFactory("embeddingClient", new SimpleMeterRegistry(), Tags.empty()),
+            Optional.empty(),
+            BedrockClientTest::noDefaultCredentials,
+            BedrockClientTest::noDefaultRegion,
+            CLOCK);
+    HttpClient indexingHttp = httpClientReturning(ok());
+    BedrockClient.injectHttpClient(indexing, indexingHttp);
+    BedrockClient query = newClient(model);
+    HttpClient queryHttp = httpClientReturning(ok());
+    BedrockClient.injectHttpClient(query, queryHttp);
+
+    indexing.embed(List.of("doc"), context(DIMS));
+    query.embed(List.of("question"), context(DIMS));
+
+    HttpRequest indexingRequest = captureRequest(indexingHttp);
+    assertEquals("bedrock-runtime.eu-west-1.amazonaws.com", indexingRequest.uri().getHost());
+    assertEquals("Bearer " + API_KEY, header(indexingRequest, "Authorization"));
+    HttpRequest queryRequest = captureRequest(queryHttp);
+    assertEquals(US_EAST_1_INVOKE_URL, queryRequest.uri().toString());
+    assertSignatureValid(queryRequest, SECRET_KEY, "us-east-1");
+  }
+
+  // ---- against a local HTTP server ----
+
+  /** Plain-HTTP stand-in for Bedrock Runtime that records what reached it. */
+  private static final class LocalBedrock implements AutoCloseable {
+    record Received(String rawPath, Headers headers, String body) {}
+
+    private final HttpServer server;
+    private final List<Received> received = new CopyOnWriteArrayList<>();
+
+    /** {@code answer} maps a request's inputText to status, x-amzn-ErrorType and body. */
+    LocalBedrock(Function<String, Answer> answer) throws IOException {
+      this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+      this.server.createContext(
+          "/",
+          exchange -> {
+            String body =
+                new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            this.received.add(
+                new Received(
+                    exchange.getRequestURI().getRawPath(), exchange.getRequestHeaders(), body));
+            Answer reply =
+                answer.apply(BsonDocument.parse(body).getString("inputText").getValue());
+            if (!reply.errorType().isEmpty()) {
+              exchange.getResponseHeaders().add("x-amzn-ErrorType", reply.errorType());
+            }
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            byte[] bytes = reply.body().getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(reply.status(), bytes.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+              out.write(bytes);
+            }
+          });
+      this.server.start();
+    }
+
+    String endpoint() {
+      return "http://127.0.0.1:" + this.server.getAddress().getPort();
+    }
+
+    List<Received> received() {
+      return this.received;
+    }
+
+    @Override
+    public void close() {
+      this.server.stop(0);
+    }
+  }
+
+  private record Answer(int status, String errorType, String body) {
+    static Answer ok() {
+      return new Answer(200, "", OK_BODY);
+    }
+  }
+
+  private static BedrockClient clientFor(LocalBedrock server, BedrockEmbeddingCredentials creds) {
+    // the real JDK HttpClient, nothing injected
+    return newClient(bedrockModel(defaultModelConfig(), creds, Optional.of(server.endpoint())));
+  }
+
+  @Test
+  public void embed_localServer_signedRequestsOverRealHttp() throws Exception {
+    try (LocalBedrock server = new LocalBedrock(text -> Answer.ok())) {
+      BedrockClient client = clientFor(server, staticKeys());
+
+      List<VectorOrError> results = client.embed(List.of("one", "", "two"), context(DIMS));
+
+      assertEquals(0.2f, floats(results.get(0))[1], 1e-6f);
+      assertEquals(VectorOrError.EMPTY_INPUT_ERROR, results.get(1));
+      assertEquals(0.2f, floats(results.get(2))[1], 1e-6f);
+      assertEquals(2, server.received().size());
+      for (LocalBedrock.Received request : server.received()) {
+        assertEquals("/model/amazon.titan-embed-text-v2%3A0/invoke", request.rawPath());
+        // a non-default port is part of the signed host
+        assertEquals(
+            server.endpoint().substring("http://".length()), request.headers().getFirst("Host"));
+        assertEquals("application/json", request.headers().getFirst("Content-Type"));
+        assertSignatureValid(
+            request.headers()::getFirst,
+            request.rawPath(),
+            request.body(),
+            SECRET_KEY,
+            "us-east-1");
+      }
+    }
+  }
+
+  @Test
+  public void embed_localServer_apiKeySentAsBearer() throws Exception {
+    try (LocalBedrock server = new LocalBedrock(text -> Answer.ok())) {
+      BedrockClient client = clientFor(server, apiKey(API_KEY));
+
+      client.embed(List.of("hello"), context(DIMS));
+
+      Headers headers = server.received().get(0).headers();
+      assertEquals("Bearer " + API_KEY, headers.getFirst("Authorization"));
+      assertNull(headers.getFirst("X-Amz-Date"));
+    }
+  }
+
+  @Test
+  public void embed_localServer_errorAnswersOverRealHttp() throws Exception {
+    String tooManyTokens = "{\"message\":\"Too many input tokens\"}";
+    try (LocalBedrock server =
+        new LocalBedrock(
+            text ->
+                switch (text) {
+                  case "too long" ->
+                      new Answer(
+                          400,
+                          "ValidationException:http://internal.amazon.com/coral/",
+                          tooManyTokens);
+                  case "throttled" ->
+                      new Answer(
+                          429,
+                          "ThrottlingException:http://internal.amazon.com/coral/",
+                          "{\"message\":\"Too many requests, please wait\"}");
+                  default -> Answer.ok();
+                })) {
+      BedrockClient client = clientFor(server, staticKeys());
+
+      List<VectorOrError> results = client.embed(List.of("fine", "too long"), context(DIMS));
+      assertTrue(results.get(0).vector.isPresent());
+      String error = results.get(1).errorMessage.orElseThrow();
+      assertTrue(error, error.contains("HTTP 400 ValidationException"));
+      assertTrue(error, error.contains("Too many input tokens"));
+
+      assertThrows(
+          EmbeddingProviderRateLimitException.class,
+          () -> client.embed(List.of("throttled"), context(DIMS)));
+    }
+  }
+
   private static final Pattern AUTHORIZATION =
       Pattern.compile(
           "AWS4-HMAC-SHA256 Credential=([^/]+)/(\\d{8})/([^/]+)/([^/]+)/aws4_request, "
@@ -1587,26 +1839,41 @@ public class BedrockClientTest {
    */
   private static void assertSignatureValid(HttpRequest request, String secretKey, String region)
       throws Exception {
-    Matcher matcher = AUTHORIZATION.matcher(header(request, "Authorization"));
-    assertTrue(header(request, "Authorization"), matcher.matches());
+    assertSignatureValid(
+        // the JDK client sets Host from the URI
+        name -> name.equals("host") ? request.uri().getHost() : header(request, name),
+        request.uri().getRawPath(),
+        requestBody(request),
+        secretKey,
+        region);
+  }
+
+  /** Same check on the headers, path and body as some server received them. */
+  private static void assertSignatureValid(
+      Function<String, String> header,
+      String rawPath,
+      String body,
+      String secretKey,
+      String region)
+      throws Exception {
+    Matcher matcher = AUTHORIZATION.matcher(header.apply("Authorization"));
+    assertTrue(header.apply("Authorization"), matcher.matches());
     String date = matcher.group(2);
     assertEquals(region, matcher.group(3));
     assertEquals("bedrock", matcher.group(4));
     String signedHeaders = matcher.group(5);
-    String amzDate = header(request, "X-Amz-Date");
+    String amzDate = header.apply("X-Amz-Date");
     assertTrue(amzDate.startsWith(date));
 
     StringBuilder canonicalHeaders = new StringBuilder();
     for (String name : signedHeaders.split(";")) {
-      // the JDK client sets Host from the URI
-      String value = name.equals("host") ? request.uri().getHost() : header(request, name);
-      canonicalHeaders.append(name).append(':').append(value.trim()).append('\n');
+      canonicalHeaders.append(name).append(':').append(header.apply(name).trim()).append('\n');
     }
     assertTrue("host must be signed", signedHeaders.contains("host"));
     assertTrue("x-amz-date must be signed", signedHeaders.contains("x-amz-date"));
 
     // every service but S3 URI-encodes each path segment twice in the canonical request
-    String canonicalPath = request.uri().getRawPath().replace("%", "%25");
+    String canonicalPath = rawPath.replace("%", "%25");
     String canonicalRequest =
         String.join(
             "\n",
@@ -1615,7 +1882,7 @@ public class BedrockClientTest {
             "",
             canonicalHeaders.toString(),
             signedHeaders,
-            sha256Hex(requestBody(request).getBytes(StandardCharsets.UTF_8)));
+            sha256Hex(body.getBytes(StandardCharsets.UTF_8)));
     String scope = date + "/" + region + "/bedrock/aws4_request";
     String stringToSign =
         String.join(
