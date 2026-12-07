@@ -6,6 +6,7 @@ import com.xgen.mongot.embedding.EmbeddingRequestContext;
 import com.xgen.mongot.embedding.MongotMetadata;
 import com.xgen.mongot.embedding.VectorOrError;
 import com.xgen.mongot.embedding.exceptions.EmbeddingProviderNonTransientException;
+import com.xgen.mongot.embedding.exceptions.EmbeddingProviderRateLimitException;
 import com.xgen.mongot.embedding.exceptions.EmbeddingProviderTransientException;
 import com.xgen.mongot.embedding.providers.configs.BedrockApiSchema;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingModelConfig;
@@ -15,6 +16,7 @@ import com.xgen.mongot.metrics.MetricsFactory;
 import com.xgen.mongot.util.concurrent.OneShotSingleThreadExecutor;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.DistributionSummary;
+import io.micrometer.core.instrument.Tags;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
@@ -35,8 +37,10 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -93,11 +97,18 @@ public class BedrockClient implements ClientInterface {
    */
   @VisibleForTesting static final int MAX_IN_FLIGHT_REQUESTS = 64;
 
+  // same cap as Voyage: an error page from a proxy can be large
+  private static final int MAX_LOGGED_RESPONSE_BODY_LENGTH = 500;
+
+  // throttling and too-long texts come in bursts: one log line per this, with a count
+  private static final Duration LOG_INTERVAL = Duration.ofMinutes(1);
+
   private static final String REDACTED = "<REDACTED>";
   private static final AwsV4HttpSigner SIGNER = AwsV4HttpSigner.create();
 
   private final String catalogModelName;
   private final String userAgent;
+  private final MetricsFactory metricsFactory;
   private final Counter invalidRequestCounter;
   private final DistributionSummary inputTokenDistribution;
   private final Supplier<AwsCredentialsProvider> defaultCredentialsProvider;
@@ -105,6 +116,14 @@ public class BedrockClient implements ClientInterface {
   // SigV4 timestamps and the default-chain grace window; fixed or stepped in tests
   private final Clock clock;
   private final Semaphore inFlight = new Semaphore(MAX_IN_FLIGHT_REQUESTS);
+
+  // texts over Titan's limits not yet in a log line, see reportTooLongTexts
+  private final AtomicLong unreportedOverCharacters = new AtomicLong();
+  private final AtomicLong unreportedOverTokens = new AtomicLong();
+  private final AtomicLong lastTooLongReportEpochMs = new AtomicLong();
+  private final AtomicLong lastThrottleLogEpochMs = new AtomicLong();
+  private final AtomicLong unloggedThrottles = new AtomicLong();
+  private volatile String lastTooLongSeenIn = "";
 
   /**
    * Fields {@link #updateConfig} can change, swapped atomically so a concurrent {@link #embed}
@@ -189,6 +208,7 @@ public class BedrockClient implements ClientInterface {
         metadata
             .map(m -> String.format("mongot/%s (%s)", m.mongotVersion(), m.mongotHostName()))
             .orElse("mongot/UNKNOWN (UNKNOWN)");
+    this.metricsFactory = metricsFactory;
     this.invalidRequestCounter = metricsFactory.counter("invalidRequestCounter");
     this.inputTokenDistribution = metricsFactory.summary("inputTokenDistribution");
     this.defaultCredentialsProvider = defaultCredentialsProvider;
@@ -209,6 +229,17 @@ public class BedrockClient implements ClientInterface {
   @Override
   public List<VectorOrError> embed(List<String> inputs, EmbeddingRequestContext context)
       throws EmbeddingProviderTransientException, EmbeddingProviderNonTransientException {
+    try {
+      return embedBatch(inputs, context);
+    } catch (EmbeddingProviderTransientException e) {
+      recordProviderError(e, context.isRebatchAttempt());
+      throw e;
+    } finally {
+      reportTooLongTexts();
+    }
+  }
+
+  private List<VectorOrError> embedBatch(List<String> inputs, EmbeddingRequestContext context) {
     if (context.autoEmbedQuantization() != VectorAutoEmbedQuantization.FLOAT) {
       throw new EmbeddingProviderNonTransientException(
           "AWS_BEDROCK provider supports only float embeddings; quantization '"
@@ -242,10 +273,13 @@ public class BedrockClient implements ClientInterface {
         context.collectionName());
 
     renewHttpClientIfStale();
-    // empty inputs get no request
+    // inputs that get no request keep their answer here
+    List<Optional<VectorOrError>> answeredLocally = new ArrayList<>(inputs.size());
     List<Optional<Sent>> pending = new ArrayList<>(inputs.size());
     for (String input : inputs) {
-      if (input.isEmpty()) {
+      Optional<VectorOrError> local = answerLocally(input, context);
+      answeredLocally.add(local);
+      if (local.isPresent()) {
         pending.add(Optional.empty());
         continue;
       }
@@ -277,11 +311,13 @@ public class BedrockClient implements ClientInterface {
     // first error would leave the rest running against the provider's quota.
     List<VectorOrError> results = new ArrayList<>(inputs.size());
     @Var long inputTokens = 0;
+    @Var int failed = 0;
     @Var Optional<EmbeddingProviderNonTransientException> nonTransient = Optional.empty();
     @Var Optional<EmbeddingProviderTransientException> transientFailure = Optional.empty();
-    for (Optional<Sent> sent : pending) {
+    for (int i = 0; i < pending.size(); i++) {
+      Optional<Sent> sent = pending.get(i);
       if (sent.isEmpty()) {
-        results.add(VectorOrError.EMPTY_INPUT_ERROR);
+        results.add(answeredLocally.get(i).orElseThrow());
         continue;
       }
       try {
@@ -289,10 +325,23 @@ public class BedrockClient implements ClientInterface {
         results.add(embedded.result());
         inputTokens += embedded.inputTokens();
       } catch (EmbeddingProviderNonTransientException e) {
+        failed++;
         nonTransient = nonTransient.or(() -> Optional.of(e));
       } catch (EmbeddingProviderTransientException e) {
+        failed++;
         transientFailure = transientFailure.or(() -> Optional.of(e));
       }
+    }
+    if (failed > 0) {
+      // one line per batch; the retry loop logs the exception with its stack trace
+      Exception first =
+          nonTransient.isPresent() ? nonTransient.get() : transientFailure.orElseThrow();
+      LOG.warn(
+          "{} of {} Bedrock requests for model {} failed, first: {}",
+          failed,
+          inputs.size(),
+          this.catalogModelName,
+          first.getMessage());
     }
     // a non-transient failure (bad credentials, unknown model) won't get better on retry
     if (nonTransient.isPresent()) {
@@ -305,6 +354,111 @@ public class BedrockClient implements ClientInterface {
       this.inputTokenDistribution.record(inputTokens);
     }
     return results;
+  }
+
+  /**
+   * Empty and over-long texts are answered without a request, since Titan rejects both. The
+   * character limit is checked in code points, so nothing Bedrock would accept is held back.
+   */
+  private Optional<VectorOrError> answerLocally(String input, EmbeddingRequestContext context) {
+    if (input.isEmpty()) {
+      return Optional.of(VectorOrError.EMPTY_INPUT_ERROR);
+    }
+    if (input.length() <= BedrockApiSchema.TITAN_MAX_INPUT_CHARACTERS) {
+      return Optional.empty();
+    }
+    int characters = input.codePointCount(0, input.length());
+    if (characters <= BedrockApiSchema.TITAN_MAX_INPUT_CHARACTERS) {
+      return Optional.empty();
+    }
+    noteTooLong(TooLong.CHARACTERS, context);
+    return Optional.of(
+        new VectorOrError(
+            String.format(
+                "Text is %d characters, over the %d-character limit of Amazon Titan Text"
+                    + " Embeddings V2; not sent to Bedrock",
+                characters, BedrockApiSchema.TITAN_MAX_INPUT_CHARACTERS)));
+  }
+
+  /** Which Titan input limit a text broke. */
+  private enum TooLong {
+    // checked here before sending
+    CHARACTERS,
+    // only Bedrock can count tokens, so its 400 tells
+    TOKENS;
+
+    String tag() {
+      return name().toLowerCase(Locale.ROOT);
+    }
+  }
+
+  private void noteTooLong(TooLong limit, EmbeddingRequestContext context) {
+    this.metricsFactory.counter("inputTooLongCounter", Tags.of("limit", limit.tag())).increment();
+    (limit == TooLong.CHARACTERS ? this.unreportedOverCharacters : this.unreportedOverTokens)
+        .incrementAndGet();
+    this.lastTooLongSeenIn =
+        String.format(
+            "index %s on %s.%s", context.indexName(), context.database(), context.collectionName());
+  }
+
+  /**
+   * At most once per {@link #LOG_INTERVAL}, log how many texts broke Titan's limits since the last
+   * line. Every one is counted in {@code inputTooLongCounter}; the log is a summary, and a tail
+   * with no batch after it waits for the next one.
+   */
+  private void reportTooLongTexts() {
+    if (this.unreportedOverCharacters.get() == 0 && this.unreportedOverTokens.get() == 0) {
+      return;
+    }
+    if (!dueForLog(this.lastTooLongReportEpochMs)) {
+      return;
+    }
+    long characters = this.unreportedOverCharacters.getAndSet(0);
+    long tokens = this.unreportedOverTokens.getAndSet(0);
+    LOG.warn(
+        "{} text(s) for Bedrock model {} broke Amazon Titan Text Embeddings V2 input limits since"
+            + " the last report: {} over {} characters, {} over {} tokens. Their documents are"
+            + " indexed without a vector. Last seen in {}.",
+        characters + tokens,
+        this.catalogModelName,
+        characters,
+        BedrockApiSchema.TITAN_MAX_INPUT_CHARACTERS,
+        tokens,
+        BedrockApiSchema.TITAN_MAX_INPUT_TOKENS,
+        this.lastTooLongSeenIn);
+  }
+
+  /** True at most once per {@link #LOG_INTERVAL} for one kind of log line. */
+  private boolean dueForLog(AtomicLong lastLoggedEpochMs) {
+    long now = this.clock.millis();
+    long last = lastLoggedEpochMs.get();
+    return now - last >= LOG_INTERVAL.toMillis() && lastLoggedEpochMs.compareAndSet(last, now);
+  }
+
+  /**
+   * Same counter and tags as the other providers' {@code embeddingProviderErrors}: one per failed
+   * {@link #embed} call that will be retried.
+   */
+  private void recordProviderError(EmbeddingProviderTransientException e, boolean rebatchAttempt) {
+    Optional<Integer> httpStatusCode =
+        e instanceof EmbeddingProviderRateLimitException
+            ? Optional.of(429)
+            : e.getReason() == EmbeddingProviderTransientException.Reason.HTTP_TIMEOUT
+                ? e.getHttpStatusCode().or(() -> Optional.of(408))
+                : e.getHttpStatusCode();
+    this.metricsFactory
+        .counter(
+            "embeddingProviderErrors",
+            Tags.of(
+                "exceptionType",
+                "EmbeddingProviderTransientException",
+                "reason",
+                e.getReason().name().toLowerCase(Locale.ROOT),
+                "errorCode",
+                httpStatusCode.map(Object::toString).orElse("none"),
+                "rebatchAttempt",
+                String.valueOf(rebatchAttempt)))
+        .increment();
   }
 
   @Override
@@ -368,6 +522,14 @@ public class BedrockClient implements ClientInterface {
         config.region().isPresent() || sigV4 || config.endpoint().isEmpty()
             ? config.region().orElseGet(this::resolveDefaultRegion)
             : "";
+    // the region becomes the host name; the catalog checks its own, this catches AWS_REGION
+    if (config.endpoint().isEmpty() && !BedrockApiSchema.isRegionName(region)) {
+      throw new EmbeddingProviderNonTransientException(
+          String.format(
+              "Region '%s' for Bedrock model %s is not an AWS region name such as us-east-1:"
+                  + " check AWS_REGION or the AWS profile",
+              region, this.catalogModelName));
+    }
     URI uri;
     try {
       uri = invokeUri(config.endpoint(), region, config.modelId());
@@ -591,7 +753,6 @@ public class BedrockClient implements ClientInterface {
         if (cause instanceof HttpConnectTimeoutException) {
           renewHttpClientAfterConnectionFailure(cause, clientForRequest);
         }
-        LOG.error("Timed out sending Bedrock embedding request", cause);
         throw new EmbeddingProviderTransientException(
             cause, EmbeddingProviderTransientException.Reason.HTTP_TIMEOUT);
       }
@@ -599,7 +760,6 @@ public class BedrockClient implements ClientInterface {
           && ConnectionFailures.indicatesConnectionLayerFailure(cause)) {
         renewHttpClientAfterConnectionFailure(cause, clientForRequest);
       }
-      LOG.error("Got an error sending Bedrock embedding request", cause);
       throw new EmbeddingProviderTransientException(
           cause, EmbeddingProviderTransientException.Reason.HTTP_IO_EXCEPTION);
     }
@@ -616,7 +776,7 @@ public class BedrockClient implements ClientInterface {
       throws EmbeddingProviderTransientException, EmbeddingProviderNonTransientException {
     int statusCode = response.statusCode();
     if (statusCode < 200 || statusCode >= 300) {
-      return new Embedded(errorResult(response, target, secrets), 0);
+      return new Embedded(errorResult(response, context, target, secrets), 0);
     }
 
     BedrockApiSchema.TitanEmbedResponse embedResponse;
@@ -645,8 +805,12 @@ public class BedrockClient implements ClientInterface {
    * everything else.
    */
   private VectorOrError errorResult(
-      HttpResponse<String> response, Target target, List<String> secrets) {
+      HttpResponse<String> response,
+      EmbeddingRequestContext context,
+      Target target,
+      List<String> secrets) {
     int statusCode = response.statusCode();
+    Optional<Integer> httpStatus = Optional.of(statusCode);
     // e.g. "ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/"
     String errorType = response.headers().firstValue("x-amzn-errortype").orElse("");
     String detail =
@@ -654,15 +818,25 @@ public class BedrockClient implements ClientInterface {
             "HTTP %d%s. Response body: %s",
             statusCode,
             errorType.isEmpty() ? "" : " " + errorType.split(":", 2)[0],
-            redact(response.body(), secrets));
+            StringUtils.abbreviate(
+                redact(response.body(), secrets), MAX_LOGGED_RESPONSE_BODY_LENGTH));
 
     // quota errors come back as 400 too, and those are worth retrying
     if (statusCode == 429
         || errorType.startsWith("ThrottlingException")
         || errorType.startsWith("ServiceQuotaExceededException")) {
-      throw new EmbeddingProviderTransientException(
-          "Rate limit exceeded (" + detail + ")",
-          EmbeddingProviderTransientException.Reason.RATE_LIMIT_EXCEEDED);
+      // the exception text reaches the user, so the provider's answer only goes to the log
+      long throttled = this.unloggedThrottles.incrementAndGet();
+      if (dueForLog(this.lastThrottleLogEpochMs)) {
+        this.unloggedThrottles.addAndGet(-throttled);
+        LOG.warn(
+            "Bedrock throttled {} request(s) for model {} since the last report, latest: {}",
+            throttled,
+            this.catalogModelName,
+            detail);
+      }
+      throw new EmbeddingProviderRateLimitException(
+          "Embedding provider rate limit exceeded, retry later");
     }
     if (statusCode == 400 && rejectsModelId(response.body())) {
       // An unknown model id is a 400 as well, not a 404. Every text would get the same answer, and
@@ -671,12 +845,14 @@ public class BedrockClient implements ClientInterface {
       throw new EmbeddingProviderNonTransientException(
           "Bedrock does not know the model (" + detail + "): check modelId and region");
     }
-    if (statusCode == 400 && rejectsInputSize(response.body())) {
-      // only this text is too long, the rest of the batch is fine
-      String errorMessage = "Got invalid request, fail fast and give up retries (" + detail + ")";
-      LOG.warn(errorMessage);
+    Optional<TooLong> tooLong =
+        statusCode == 400 ? rejectedInputSize(response.body()) : Optional.empty();
+    if (tooLong.isPresent()) {
+      // only this text is too long, the rest of the batch is fine; reportTooLongTexts logs it
       this.invalidRequestCounter.increment();
-      return new VectorOrError(errorMessage);
+      noteTooLong(tooLong.get(), context);
+      return new VectorOrError(
+          "Got invalid request, fail fast and give up retries (" + detail + ")");
     }
     if (statusCode == 400) {
       // Anything else is about the request itself (a non-Titan-V2 model, unsupported throughput
@@ -691,13 +867,15 @@ public class BedrockClient implements ClientInterface {
     if (statusCode == 408) {
       throw new EmbeddingProviderTransientException(
           "Model timeout (" + detail + ")",
-          EmbeddingProviderTransientException.Reason.HTTP_TIMEOUT);
+          EmbeddingProviderTransientException.Reason.HTTP_TIMEOUT,
+          httpStatus);
     }
     if (errorType.startsWith("ExpiredToken") && target.refreshableCredentials()) {
       // temporary credentials ran out mid-flight; the next attempt resolves fresh ones
       throw new EmbeddingProviderTransientException(
           "AWS credentials expired (" + detail + ")",
-          EmbeddingProviderTransientException.Reason.HTTP_NON_OK_STATUS);
+          EmbeddingProviderTransientException.Reason.HTTP_NON_OK_STATUS,
+          httpStatus);
     }
     if (errorType.startsWith("ExpiredToken")) {
       // a sessionToken from the catalog stays expired however often it is retried
@@ -721,7 +899,8 @@ public class BedrockClient implements ClientInterface {
       // ModelErrorException: the model failed on this request, AWS says to retry
       throw new EmbeddingProviderTransientException(
           "Model error (" + detail + ")",
-          EmbeddingProviderTransientException.Reason.HTTP_NON_OK_STATUS);
+          EmbeddingProviderTransientException.Reason.HTTP_NON_OK_STATUS,
+          httpStatus);
     }
     if (statusCode >= 400 && statusCode < 500) {
       // e.g. 404 from an endpoint that isn't Bedrock Runtime. Retrying the identical request gets
@@ -733,7 +912,8 @@ public class BedrockClient implements ClientInterface {
     // 5xx: InternalServerException, ServiceUnavailableException, ModelNotReadyException
     throw new EmbeddingProviderTransientException(
         "Got non OK status (" + detail + ")",
-        EmbeddingProviderTransientException.Reason.HTTP_NON_OK_STATUS);
+        EmbeddingProviderTransientException.Reason.HTTP_NON_OK_STATUS,
+        httpStatus);
   }
 
   /** "The provided model identifier is invalid." */
@@ -745,12 +925,16 @@ public class BedrockClient implements ClientInterface {
    * Titan's per-text limits: "expected maxLength: 50000, actual: 60000" (characters) and "Too many
    * input tokens" (8192 tokens).
    */
-  private static boolean rejectsInputSize(@Nullable String body) {
+  private static Optional<TooLong> rejectedInputSize(@Nullable String body) {
     if (body == null) {
-      return false;
+      return Optional.empty();
     }
     String lower = body.toLowerCase(Locale.ROOT);
-    return lower.contains("maxlength") || lower.contains("too many input tokens");
+    // "expected maxLength: 50000, actual: 60000" if Bedrock counts characters differently
+    if (lower.contains("maxlength")) {
+      return Optional.of(TooLong.CHARACTERS);
+    }
+    return lower.contains("too many input tokens") ? Optional.of(TooLong.TOKENS) : Optional.empty();
   }
 
   /**

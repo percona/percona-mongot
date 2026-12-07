@@ -59,6 +59,21 @@ public class BedrockApiSchemaTest {
   }
 
   @Test
+  public void isRegionName() {
+    for (String region :
+        new String[] {"us-east-1", "eu-west-3", "ap-southeast-2", "us-gov-west-1", "cn-north-1"}) {
+      assertTrue(region, BedrockApiSchema.isRegionName(region));
+    }
+    for (String region :
+        new String[] {
+          "", "us-east", "US-EAST-1", "us-east-1.evil.com", "evil.com/x", "us-east-1 ",
+          "us-east-123"
+        }) {
+      assertFalse(region, BedrockApiSchema.isRegionName(region));
+    }
+  }
+
+  @Test
   public void request_allFields() {
     BsonDocument body =
         BsonDocument.parse(

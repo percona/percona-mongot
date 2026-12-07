@@ -1270,12 +1270,13 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
 
     @Override
     public int getOutputDimensions() {
-      return this.outputDimensions.orElse(1024);
+      return this.outputDimensions.orElse(BedrockApiSchema.TITAN_DEFAULT_DIMENSIONS);
     }
 
     @Override
     public Optional<Integer> getConfiguredOutputDimensions() {
-      return this.outputDimensions;
+      // Titan's own default, so an index without numDimensions still resolves
+      return Optional.of(getOutputDimensions());
     }
 
     @Override
@@ -1325,6 +1326,15 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
         return parser
             .getContext()
             .handleSemanticError("outputDimensions must be 256, 512 or 1024");
+      }
+      // it becomes the endpoint host name
+      if (config.configuredRegion().isPresent()
+          && !BedrockApiSchema.isRegionName(config.configuredRegion().get())) {
+        return parser
+            .getContext()
+            .handleSemanticError(
+                "region must be an AWS region name such as us-east-1, got "
+                    + config.configuredRegion().get());
       }
       // every text would come back as a 400, so refuse it here
       Optional<String> otherModel =

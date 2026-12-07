@@ -28,6 +28,22 @@ public class BedrockApiSchema {
   /** Values Titan Text Embeddings V2 accepts for {@code dimensions}. */
   public static final Set<Integer> TITAN_DIMENSIONS = Set.of(256, 512, 1024);
 
+  /** What Titan produces when {@code dimensions} isn't sent. */
+  public static final int TITAN_DEFAULT_DIMENSIONS = 1024;
+
+  // Titan's per-text limits, both apply:
+  // https://docs.aws.amazon.com/bedrock/latest/userguide/titan-embedding-models.html
+  public static final int TITAN_MAX_INPUT_CHARACTERS = 50_000;
+  public static final int TITAN_MAX_INPUT_TOKENS = 8_192;
+
+  // us-east-1, us-gov-west-1, cn-north-1, ap-southeast-2, ...
+  private static final Pattern REGION_NAME = Pattern.compile("[a-z]{2}(-[a-z]+)+-[0-9]{1,2}");
+
+  /** Whether {@code region} looks like an AWS region name. It ends up in the endpoint host. */
+  public static boolean isRegionName(String region) {
+    return REGION_NAME.matcher(region).matches();
+  }
+
   // provider.model[:version], optionally behind an inference profile prefix such as "us."
   private static final Pattern FOUNDATION_MODEL_ID =
       Pattern.compile("([a-z]+\\.)?[a-z0-9]+\\.[a-z0-9-]+(:.*)?");

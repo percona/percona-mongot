@@ -281,7 +281,8 @@ public class EmbeddingConfigFactoryTest {
     assertEquals(8, config.getBatchSize());
     assertEquals(65_536, config.getBatchTokenLimit());
     assertEquals(1024, config.getOutputDimensions());
-    assertEquals(Optional.empty(), config.getConfiguredOutputDimensions());
+    // Titan's own default, so an index without numDimensions still resolves
+    assertEquals(Optional.of(1024), config.getConfiguredOutputDimensions());
     assertEquals(
         Optional.of(VectorAutoEmbedQuantization.FLOAT), config.getConfiguredQuantization());
     assertEquals(Optional.empty(), config.getConfiguredSimilarityByQuantization());
@@ -295,6 +296,29 @@ public class EmbeddingConfigFactoryTest {
         (BedrockModelConfig) modelConfig(tagged("AWS_BEDROCK", "{modelId: ' ', region: '  '}"));
     assertEquals(Optional.empty(), config.configuredRegion());
     assertEquals("catalog-name", config.modelIdOrDefault("catalog-name"));
+  }
+
+  @Test
+  public void getModelConfig_bedrock_regionNames() throws Exception {
+    for (String region :
+        new String[] {"us-east-1", "eu-central-2", "ap-southeast-4", "us-gov-west-1"}) {
+      assertEquals(
+          Optional.of(region),
+          ((BedrockModelConfig) modelConfig(tagged("AWS_BEDROCK", "{region: '" + region + "'}")))
+              .configuredRegion());
+    }
+  }
+
+  @Test
+  public void getModelConfig_bedrock_notARegionName_throws() {
+    // the region ends up in the request host, so anything else is rejected up front
+    for (String region :
+        new String[] {"US-EAST-1", "us-east-1;evil", "evil.com/x", "us_east_1", "useast1"}) {
+      assertThrows(
+          "region " + region,
+          BsonParseException.class,
+          () -> modelConfig(tagged("AWS_BEDROCK", "{region: '" + region + "'}")));
+    }
   }
 
   @Test

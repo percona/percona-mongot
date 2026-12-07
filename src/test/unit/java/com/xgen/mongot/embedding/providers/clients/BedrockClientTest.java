@@ -17,6 +17,7 @@ import static org.mockito.Mockito.verify;
 import com.xgen.mongot.embedding.EmbeddingRequestContext;
 import com.xgen.mongot.embedding.VectorOrError;
 import com.xgen.mongot.embedding.exceptions.EmbeddingProviderNonTransientException;
+import com.xgen.mongot.embedding.exceptions.EmbeddingProviderRateLimitException;
 import com.xgen.mongot.embedding.exceptions.EmbeddingProviderTransientException;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingModelConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig;
@@ -27,7 +28,9 @@ import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.Servic
 import com.xgen.mongot.index.definition.quantization.VectorAutoEmbedQuantization;
 import com.xgen.mongot.metrics.MetricsFactory;
 import com.xgen.mongot.util.bson.FloatVector;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.DistributionSummary;
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
@@ -296,6 +299,33 @@ public class BedrockClientTest {
 
   private static String header(HttpRequest request, String name) {
     return request.headers().firstValue(name).orElseThrow();
+  }
+
+  private static BedrockClient meteredClientReturning(
+      HttpResponse<String> response, SimpleMeterRegistry registry) throws Exception {
+    BedrockClient client =
+        newClient(
+            bedrockModel(staticKeys()),
+            BedrockClientTest::noDefaultCredentials,
+            BedrockClientTest::noDefaultRegion,
+            registry);
+    BedrockClient.injectHttpClient(client, httpClientReturning(response));
+    return client;
+  }
+
+  /** Counters named {@code name}, whatever prefix the MetricsFactory adds. */
+  private static List<Counter> counters(SimpleMeterRegistry registry, String name) {
+    return registry.getMeters().stream()
+        .filter(meter -> meter.getId().getName().endsWith(name))
+        .map(Counter.class::cast)
+        .toList();
+  }
+
+  private static double count(SimpleMeterRegistry registry, String name, String tag, String value) {
+    return counters(registry, name).stream()
+        .filter(counter -> value.equals(counter.getId().getTag(tag)))
+        .mapToDouble(Counter::count)
+        .sum();
   }
 
   // ---- request shape ----
@@ -627,6 +657,32 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_defaultRegionNotARegionName_nonTransientAndSendsNothing() throws Exception {
+    // the region becomes the host name, so AWS_REGION=evil.com/x must not pick the host
+    EmbeddingModelConfig model =
+        bedrockModel(
+            modelConfig(Optional.of(MODEL_ID), Optional.empty(), Optional.empty()),
+            staticKeys(),
+            Optional.empty());
+    BedrockClient client =
+        newClient(
+            model,
+            BedrockClientTest::noDefaultCredentials,
+            () -> "evil.com/x",
+            new SimpleMeterRegistry());
+    HttpClient http = httpClientReturning(ok());
+    BedrockClient.injectHttpClient(client, http);
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("not an AWS region name"));
+    verify(http, never()).sendAsync(any(HttpRequest.class), anyBodyHandler());
+  }
+
+  @Test
   public void embed_endpointWithoutHttpScheme_nonTransient() throws Exception {
     // "host:port" parses as a URI with scheme "host"; the JDK client would throw on it
     for (String endpoint :
@@ -923,6 +979,69 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_inputOverSizeLimits_countedByLimit() throws Exception {
+    Map<String, String> limits =
+        Map.of(
+            "{\"message\":\"Too many input tokens\"}", "tokens",
+            "{\"message\":\"Malformed input request: expected maxLength: 50000, actual: 50001\"}",
+                "characters");
+    for (Map.Entry<String, String> entry : limits.entrySet()) {
+      SimpleMeterRegistry registry = new SimpleMeterRegistry();
+      BedrockClient client =
+          meteredClientReturning(response(400, entry.getKey(), "ValidationException"), registry);
+
+      client.embed(List.of("too long", "too long"), context(DIMS));
+
+      assertEquals(
+          entry.getValue(),
+          2.0,
+          count(registry, "inputTooLongCounter", "limit", entry.getValue()),
+          0);
+      assertEquals(2.0, counters(registry, "invalidRequestCounter").get(0).count(), 0);
+    }
+  }
+
+  @Test
+  public void embed_textOverCharacterLimit_failsWithoutRequest() throws Exception {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    BedrockClient client =
+        newClient(
+            bedrockModel(staticKeys()),
+            BedrockClientTest::noDefaultCredentials,
+            BedrockClientTest::noDefaultRegion,
+            registry);
+    HttpClient http = httpClientReturning(ok());
+    BedrockClient.injectHttpClient(client, http);
+    String atLimit = "a".repeat(50_000);
+    String overLimit = "a".repeat(50_001);
+
+    List<VectorOrError> results = client.embed(List.of(atLimit, overLimit), context(DIMS));
+
+    assertTrue(results.get(0).vector.isPresent());
+    String error = results.get(1).errorMessage.orElseThrow();
+    assertTrue(error, error.contains("50001 characters"));
+    assertTrue(error, error.contains("not sent to Bedrock"));
+    List<HttpRequest> sent = captureRequests(http, 1);
+    assertEquals(
+        atLimit, BsonDocument.parse(requestBody(sent.get(0))).getString("inputText").getValue());
+    assertEquals(1.0, count(registry, "inputTooLongCounter", "limit", "characters"), 0);
+  }
+
+  @Test
+  public void embed_characterLimitCountsCodePoints() throws Exception {
+    // 50,000 emoji are 100,000 Java chars but 50,000 characters, so they still go out
+    BedrockClient client = newClient(bedrockModel(staticKeys()));
+    HttpClient http = httpClientReturning(ok());
+    BedrockClient.injectHttpClient(client, http);
+
+    List<VectorOrError> results =
+        client.embed(List.of(Character.toString(0x1F600).repeat(50_000)), context(DIMS));
+
+    assertTrue(results.get(0).vector.isPresent());
+    captureRequest(http);
+  }
+
+  @Test
   public void embed_requestRejectedAsHttp400_nonTransient() throws Exception {
     // what Titan Embeddings G1 answers for the V2 request; as per-input errors every text would
     // fail and the index would finish building with no vectors in it
@@ -970,9 +1089,10 @@ public class BedrockClientTest {
       BedrockClient client =
           clientReturning(response(400, "{\"message\":\"slow down\"}", errorType));
 
-      EmbeddingProviderTransientException e =
+      EmbeddingProviderRateLimitException e =
           assertThrows(
-              EmbeddingProviderTransientException.class,
+              errorType,
+              EmbeddingProviderRateLimitException.class,
               () -> client.embed(List.of("hello"), context(DIMS)));
 
       assertEquals(
@@ -988,12 +1108,14 @@ public class BedrockClientTest {
         clientReturning(
             response(429, "{\"message\":\"Too many requests\"}", "ThrottlingException"));
 
-    EmbeddingProviderTransientException e =
+    EmbeddingProviderRateLimitException e =
         assertThrows(
-            EmbeddingProviderTransientException.class,
+            EmbeddingProviderRateLimitException.class,
             () -> client.embed(List.of("hello"), context(DIMS)));
 
     assertEquals(EmbeddingProviderTransientException.Reason.RATE_LIMIT_EXCEEDED, e.getReason());
+    // user-facing, so the same text as the other providers and nothing from AWS
+    assertEquals("Embedding provider rate limit exceeded, retry later", e.getMessage());
   }
 
   @Test
@@ -1088,7 +1210,91 @@ public class BedrockClientTest {
               () -> client.embed(List.of("hello"), context(DIMS)));
 
       assertEquals("HTTP " + entry.getKey(), entry.getValue(), e.getReason());
+      assertEquals("HTTP " + entry.getKey(), Optional.of(entry.getKey()), e.getHttpStatusCode());
     }
+  }
+
+  @Test
+  public void embed_retryableFailures_countedAsProviderErrors() throws Exception {
+    // same counter and tags as Voyage, so one dashboard covers every provider
+    Map<HttpResponse<String>, String> errorCodes =
+        Map.of(
+            response(503, "{}", ""), "503",
+            response(429, "{}", "ThrottlingException"), "429",
+            response(400, "{}", "ServiceQuotaExceededException"), "429",
+            response(408, "{}", ""), "408");
+    for (Map.Entry<HttpResponse<String>, String> entry : errorCodes.entrySet()) {
+      SimpleMeterRegistry registry = new SimpleMeterRegistry();
+      BedrockClient client = meteredClientReturning(entry.getKey(), registry);
+
+      assertThrows(
+          EmbeddingProviderTransientException.class,
+          () -> client.embed(List.of("one", "two"), context(DIMS)));
+
+      List<Counter> errors = counters(registry, "embeddingProviderErrors");
+      // one per failed batch, not per request
+      assertEquals(entry.getValue(), 1, errors.size());
+      Meter.Id id = errors.get(0).getId();
+      assertEquals(1.0, errors.get(0).count(), 0);
+      assertEquals(entry.getValue(), id.getTag("errorCode"));
+      assertEquals("EmbeddingProviderTransientException", id.getTag("exceptionType"));
+      assertEquals("false", id.getTag("rebatchAttempt"));
+    }
+  }
+
+  @Test
+  public void embed_transportFailures_countedWithoutHttpStatus() throws Exception {
+    Map<Throwable, String> errorCodes =
+        Map.of(
+            new IOException("stream reset"), "none",
+            new HttpTimeoutException("request timed out"), "408");
+    for (Map.Entry<Throwable, String> entry : errorCodes.entrySet()) {
+      SimpleMeterRegistry registry = new SimpleMeterRegistry();
+      BedrockClient client =
+          newClient(
+              bedrockModel(staticKeys()),
+              BedrockClientTest::noDefaultCredentials,
+              BedrockClientTest::noDefaultRegion,
+              registry);
+      BedrockClient.injectHttpClient(client, httpClientFailing(entry.getKey()));
+
+      assertThrows(
+          EmbeddingProviderTransientException.class,
+          () -> client.embed(List.of("hello"), context(DIMS)));
+
+      List<Counter> errors = counters(registry, "embeddingProviderErrors");
+      assertEquals(1, errors.size());
+      assertEquals(entry.getValue(), errors.get(0).getId().getTag("errorCode"));
+    }
+  }
+
+  @Test
+  public void embed_nonTransientFailure_notCountedAsProviderError() throws Exception {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    BedrockClient client =
+        meteredClientReturning(response(403, "{}", "AccessDeniedException"), registry);
+
+    assertThrows(
+        EmbeddingProviderNonTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertEquals(List.of(), counters(registry, "embeddingProviderErrors"));
+  }
+
+  @Test
+  public void embed_longErrorBody_truncated() throws Exception {
+    // e.g. an HTML error page from a proxy in front of the endpoint
+    String body = "<html>" + "x".repeat(5_000) + "</html>";
+    BedrockClient client = clientReturning(response(502, body, ""));
+
+    EmbeddingProviderTransientException e =
+        assertThrows(
+            EmbeddingProviderTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("<html>xxx"));
+    assertFalse(e.getMessage(), e.getMessage().contains("</html>"));
+    assertTrue(e.getMessage(), e.getMessage().length() < 700);
   }
 
   @Test
