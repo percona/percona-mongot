@@ -902,4 +902,20 @@ public class EmbeddingServiceManagerConfigTest {
 
     assertTrue(loadCatalog(catalog.replace("batchSize: 8", "batchSize: 0")).isEmpty());
   }
+
+  @Test
+  public void loadEmbeddingServiceConfig_bedrockOtherModelId_failsClosed() throws Exception {
+    // G1 takes a different request body, so Bedrock would reject every text
+    String catalog =
+        shippedExample("titan-embed-text-v2")
+            .replace("\"<your-aws-access-key-id>\"", "\"AKIDEXAMPLE\"")
+            .replace("\"<your-aws-secret-access-key>\"", "\"test-secret\"");
+    assertTrue(catalog, catalog.contains("modelId: amazon.titan-embed-text-v2:0"));
+
+    assertTrue(
+        loadCatalog(
+                catalog.replace(
+                    "modelId: amazon.titan-embed-text-v2:0", "modelId: amazon.titan-embed-text-v1"))
+            .isEmpty());
+  }
 }

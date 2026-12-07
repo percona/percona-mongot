@@ -741,30 +741,56 @@ public class BedrockClientTest {
   // ---- response handling ----
 
   @Test
-  public void embed_validationError_failsOnlyThatInput() throws Exception {
-    BedrockClient client = newClient(bedrockModel(staticKeys()));
-    HttpClient http =
-        httpClient(
-            text ->
-                CompletableFuture.completedFuture(
-                    text.equals("too long")
-                        ? response(
-                            400,
-                            "{\"message\":\"Too many input tokens\"}",
-                            "ValidationException:http://internal.amazon.com/coral/")
-                        : ok()));
-    BedrockClient.injectHttpClient(client, http);
+  public void embed_inputOverSizeLimits_failsOnlyThatInput() throws Exception {
+    // token limit, and the character limit as Bedrock words it
+    for (String body :
+        new String[] {
+          "{\"message\":\"Too many input tokens\"}",
+          "{\"message\":\"Malformed input request: expected maxLength: 50000, actual: 60000,"
+              + " please reformat your input and try again.\"}"
+        }) {
+      BedrockClient client = newClient(bedrockModel(staticKeys()));
+      HttpClient http =
+          httpClient(
+              text ->
+                  CompletableFuture.completedFuture(
+                      text.equals("too long")
+                          ? response(
+                              400, body, "ValidationException:http://internal.amazon.com/coral/")
+                          : ok()));
+      BedrockClient.injectHttpClient(client, http);
 
-    List<VectorOrError> results =
-        client.embed(List.of("fine", "too long", "also fine"), context(DIMS));
+      List<VectorOrError> results =
+          client.embed(List.of("fine", "too long", "also fine"), context(DIMS));
 
-    assertTrue(results.get(0).vector.isPresent());
-    assertTrue(results.get(2).vector.isPresent());
-    String error = results.get(1).errorMessage.orElseThrow();
-    assertTrue(error, error.contains("HTTP 400 ValidationException"));
-    assertTrue(error, error.contains("Too many input tokens"));
-    // the internal error-type URL is not echoed
-    assertFalse(error, error.contains("internal.amazon.com"));
+      assertTrue(results.get(0).vector.isPresent());
+      assertTrue(results.get(2).vector.isPresent());
+      String error = results.get(1).errorMessage.orElseThrow();
+      assertTrue(error, error.contains("HTTP 400 ValidationException"));
+      // the internal error-type URL is not echoed
+      assertFalse(error, error.contains("internal.amazon.com"));
+    }
+  }
+
+  @Test
+  public void embed_requestRejectedAsHttp400_nonTransient() throws Exception {
+    // what Titan Embeddings G1 answers for the V2 request; as per-input errors every text would
+    // fail and the index would finish building with no vectors in it
+    BedrockClient client =
+        clientReturning(
+            response(
+                400,
+                "{\"message\":\"Malformed input request: extraneous key [dimensions] is not"
+                    + " permitted, please reformat your input and try again.\"}",
+                "ValidationException:http://internal.amazon.com/coral/"));
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("one", "two"), context(DIMS)));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("extraneous key [dimensions]"));
+    assertTrue(e.getMessage(), e.getMessage().contains("Titan Text Embeddings V2"));
   }
 
   @Test

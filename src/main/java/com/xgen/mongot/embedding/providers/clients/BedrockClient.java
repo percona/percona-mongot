@@ -597,8 +597,8 @@ public class BedrockClient implements ClientInterface {
   }
 
   /**
-   * Map a non-2xx response: a per-input error for a text Bedrock rejected as invalid, an exception
-   * for everything else.
+   * Map a non-2xx response: a per-input error for a text over Titan's size limits, an exception for
+   * everything else.
    */
   private VectorOrError errorResult(
       HttpResponse<String> response, Target target, List<String> secrets) {
@@ -627,13 +627,22 @@ public class BedrockClient implements ClientInterface {
       throw new EmbeddingProviderNonTransientException(
           "Bedrock does not know the model (" + detail + "): check modelId and region");
     }
-    if (statusCode == 400) {
-      // ValidationException: empty or over-long text. Only this input is affected, the rest of the
-      // batch is fine.
+    if (statusCode == 400 && rejectsInputSize(response.body())) {
+      // only this text is too long, the rest of the batch is fine
       String errorMessage = "Got invalid request, fail fast and give up retries (" + detail + ")";
       LOG.warn(errorMessage);
       this.invalidRequestCounter.increment();
       return new VectorOrError(errorMessage);
+    }
+    if (statusCode == 400) {
+      // Anything else is about the request itself (a non-Titan-V2 model, unsupported throughput
+      // mode, ...), so every text would get it and the index would end up built but empty.
+      this.invalidRequestCounter.increment();
+      throw new EmbeddingProviderNonTransientException(
+          "Bedrock rejected the request ("
+              + detail
+              + "): modelId must be Amazon Titan Text Embeddings V2 available on demand in the"
+              + " region");
     }
     if (statusCode == 408) {
       throw new EmbeddingProviderTransientException(
@@ -686,6 +695,18 @@ public class BedrockClient implements ClientInterface {
   /** "The provided model identifier is invalid." */
   private static boolean rejectsModelId(@Nullable String body) {
     return body != null && body.toLowerCase(Locale.ROOT).contains("model identifier");
+  }
+
+  /**
+   * Titan's per-text limits: "expected maxLength: 50000, actual: 60000" (characters) and "Too many
+   * input tokens" (8192 tokens).
+   */
+  private static boolean rejectsInputSize(@Nullable String body) {
+    if (body == null) {
+      return false;
+    }
+    String lower = body.toLowerCase(Locale.ROOT);
+    return lower.contains("maxlength") || lower.contains("too many input tokens");
   }
 
   /**

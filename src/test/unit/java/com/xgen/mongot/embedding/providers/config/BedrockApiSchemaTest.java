@@ -4,6 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 import com.xgen.mongot.embedding.providers.configs.BedrockApiSchema;
 import com.xgen.mongot.embedding.providers.configs.BedrockApiSchema.MalformedResponseException;
@@ -15,6 +16,47 @@ import org.bson.BsonDocument;
 import org.junit.Test;
 
 public class BedrockApiSchemaTest {
+
+  @Test
+  public void namesOtherModel_titanV2InAnyFormPasses() {
+    for (String id :
+        new String[] {
+          "amazon.titan-embed-text-v2:0",
+          "us.amazon.titan-embed-text-v2:0",
+          "arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0",
+          // the catalog model name, used when modelId is unset
+          "titan-embed-text-v2",
+        }) {
+      assertFalse(id, BedrockApiSchema.namesOtherModel(id));
+    }
+  }
+
+  @Test
+  public void namesOtherModel_opaqueIdsPass() {
+    for (String id :
+        new String[] {
+          "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/abc123xyz",
+          "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4",
+          "my-embedder",
+        }) {
+      assertFalse(id, BedrockApiSchema.namesOtherModel(id));
+    }
+  }
+
+  @Test
+  public void namesOtherModel_otherFoundationModels() {
+    for (String id :
+        new String[] {
+          "amazon.titan-embed-text-v1",
+          "amazon.titan-embed-g1-text-02",
+          "cohere.embed-english-v3",
+          "us.cohere.embed-v4:0",
+          "amazon.nova-2-multimodal-embeddings-v1:0",
+          "arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v1",
+        }) {
+      assertTrue(id, BedrockApiSchema.namesOtherModel(id));
+    }
+  }
 
   @Test
   public void request_allFields() {

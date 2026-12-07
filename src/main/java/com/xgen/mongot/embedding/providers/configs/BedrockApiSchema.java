@@ -5,8 +5,10 @@ import com.xgen.mongot.util.bson.Vector;
 import com.xgen.mongot.util.bson.parser.BsonDocumentBuilder;
 import com.xgen.mongot.util.bson.parser.DocumentEncodable;
 import com.xgen.mongot.util.bson.parser.Field;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 import org.bson.BSONException;
 import org.bson.BsonArray;
 import org.bson.BsonDocument;
@@ -25,6 +27,21 @@ public class BedrockApiSchema {
 
   /** Values Titan Text Embeddings V2 accepts for {@code dimensions}. */
   public static final Set<Integer> TITAN_DIMENSIONS = Set.of(256, 512, 1024);
+
+  // provider.model[:version], optionally behind an inference profile prefix such as "us."
+  private static final Pattern FOUNDATION_MODEL_ID =
+      Pattern.compile("([a-z]+\\.)?[a-z0-9]+\\.[a-z0-9-]+(:.*)?");
+
+  /**
+   * Whether {@code modelId} names a Bedrock model other than Titan Text Embeddings V2, e.g. {@code
+   * amazon.titan-embed-text-v1} or {@code cohere.embed-english-v3}. Those take a different request
+   * body. Ids that don't name a model (provisioned throughput or application inference profile
+   * ARNs) pass and Bedrock decides.
+   */
+  public static boolean namesOtherModel(String modelId) {
+    String id = modelId.substring(modelId.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+    return !id.contains("titan-embed-text-v2") && FOUNDATION_MODEL_ID.matcher(id).matches();
+  }
 
   public static class TitanEmbedRequest implements DocumentEncodable {
     public static class Fields {

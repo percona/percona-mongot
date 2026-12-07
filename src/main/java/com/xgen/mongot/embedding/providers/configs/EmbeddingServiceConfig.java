@@ -1326,6 +1326,18 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
             .getContext()
             .handleSemanticError("outputDimensions must be 256, 512 or 1024");
       }
+      // every text would come back as a 400, so refuse it here
+      Optional<String> otherModel =
+          config.modelId.map(String::trim).filter(BedrockApiSchema::namesOtherModel);
+      if (otherModel.isPresent()) {
+        return parser
+            .getContext()
+            .handleSemanticError(
+                "modelId "
+                    + otherModel.get()
+                    + " is not supported: only Amazon Titan Text Embeddings V2"
+                    + " (amazon.titan-embed-text-v2:0) is");
+      }
       // batches are only split once they reach batchSize, so 0 would never split
       if (config.batchSize.isPresent() && config.batchSize.get() <= 0) {
         return parser.getContext().handleSemanticError("batchSize must be positive");
