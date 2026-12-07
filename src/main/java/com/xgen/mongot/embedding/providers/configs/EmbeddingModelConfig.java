@@ -280,7 +280,9 @@ public record EmbeddingModelConfig(
             : baseModelConfig.queryPrefix,
         overrideModelConfig.documentPrefix.isPresent()
             ? overrideModelConfig.documentPrefix
-            : baseModelConfig.documentPrefix);
+            : baseModelConfig.documentPrefix,
+        overrideModelConfig.queryInputType.or(() -> baseModelConfig.queryInputType),
+        overrideModelConfig.documentInputType.or(() -> baseModelConfig.documentInputType));
   }
 
   private static ModelConfig consolidateHuggingFaceModelConfig(

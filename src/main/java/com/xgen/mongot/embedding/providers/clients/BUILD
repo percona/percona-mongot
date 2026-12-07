@@ -6,12 +6,16 @@ java_library(
         "ClientInterface.java",
         "ConnectionFailures.java",
         "EmbeddingClientFactory.java",
+        "EntraTokenProvider.java",
         "HuggingFaceClient.java",
         "OpenAiCompatClient.java",
         "VoyageClient.java",
     ],
     visibility = ["//:__subpackages__"],
-    exports = ["//src/main/java/com/xgen/mongot/embedding"],
+    exports = [
+        "//src/main/java/com/xgen/mongot/embedding",
+        "//src/main/java/com/xgen/mongot/embedding/providers/configs",
+    ],
     deps = [
         "//src/main/java/com/xgen/mongot/embedding",
         "//src/main/java/com/xgen/mongot/embedding/exceptions",

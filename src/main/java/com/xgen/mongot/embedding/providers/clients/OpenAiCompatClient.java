@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.bson.BsonDocument;
+import org.bson.BsonString;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,8 +44,9 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Unlike {@link VoyageClient} there's no multi-tenant routing, flex tier / AIMD, or billing
  * metadata: just an HTTP/2 client (renewed periodically and on failure), optional API-key auth
- * ({@code Authorization: Bearer} or an Azure {@code api-key} header), base64-float decoding, and
- * key redaction in logs.
+ * ({@code Authorization: Bearer} or an Azure {@code api-key} header) or Microsoft Entra ID token
+ * auth ({@link EntraTokenProvider}, for Azure AI Foundry), base64-float decoding, and key redaction
+ * in logs.
  *
  * <p>float vectors only; scalar/binary quantization requests fail fast (not implemented yet).
  */
@@ -99,7 +101,12 @@ public class OpenAiCompatClient implements ClientInterface {
       boolean forwardDimensions,
       // prepended to each input; query and document tiers differ (queryPrefix/documentPrefix).
       // empty = no prefix.
-      String inputPrefix) {}
+      String inputPrefix,
+      // sent as `input_type` when set; query and document tiers differ
+      // (queryInputType/documentInputType), e.g. Cohere "query" / "document".
+      Optional<String> inputType,
+      // Entra ID bearer-token auth; when present it replaces apiKey/authHeaderName.
+      Optional<EntraTokenProvider> tokenProvider) {}
 
   private volatile RequestConfig requestConfig;
 
@@ -136,12 +143,13 @@ public class OpenAiCompatClient implements ClientInterface {
     this.requestConfig = buildRequestConfig(workloadParams, tier);
     LOG.debug(
         "Initialized OpenAI-compatible client: model={}, endpoint={}, tier={}, apiKey={},"
-            + " authHeader={}",
+            + " authHeader={}, entraId={}",
         this.modelId,
         this.requestConfig.endpoint(),
         tier,
         this.requestConfig.apiKey().isPresent() ? "set" : "none",
-        this.requestConfig.authHeaderName());
+        this.requestConfig.authHeaderName(),
+        this.requestConfig.tokenProvider().map(EntraTokenProvider::type).orElse(null));
   }
 
   @Override
@@ -174,7 +182,7 @@ public class OpenAiCompatClient implements ClientInterface {
         context.database(),
         context.collectionName());
 
-    HttpRequest request;
+    @Var HttpRequest request;
     try {
       request = buildRequest(filteredInput, context, requestConfig);
     } catch (IllegalArgumentException e) {
@@ -195,14 +203,33 @@ public class OpenAiCompatClient implements ClientInterface {
     renewHttpClientIfStale();
     HttpClient clientForRequest = this.httpClient;
     try {
+      @Var
       HttpResponse<String> response =
           clientForRequest.send(request, HttpResponse.BodyHandlers.ofString());
+      if (response.statusCode() == 401 && requestConfig.tokenProvider().isPresent()) {
+        // the cached Entra token may have been revoked or expired early: fetch a fresh one and
+        // retry once. a second 401 (Azure also answers a missing role with 401 PermissionDenied)
+        // or a 403 fails below as non-transient.
+        LOG.info(
+            "OpenAI-compatible provider rejected the Entra ID token for model {}; refreshing it",
+            this.modelId);
+        requestConfig
+            .tokenProvider()
+            .get()
+            .invalidate(sentCredential(request, requestConfig).orElseThrow());
+        request = buildRequest(filteredInput, context, requestConfig);
+        response = clientForRequest.send(request, HttpResponse.BodyHandlers.ofString());
+      }
       LOG.debug(
           "Received OpenAI-compatible embedding response: model={}, statusCode={}, inputCount={}",
           this.modelId,
           response.statusCode(),
           filteredInput.size());
-      return extractVectorsFromResponse(response, inputs, requestConfig.apiKey());
+      return extractVectorsFromResponse(
+          response,
+          inputs,
+          sentCredential(request, requestConfig),
+          requestConfig.tokenProvider().isPresent());
     } catch (HttpTimeoutException e) {
       if (e instanceof HttpConnectTimeoutException) {
         renewHttpClientAfterConnectionFailure(e, clientForRequest);
@@ -231,12 +258,25 @@ public class OpenAiCompatClient implements ClientInterface {
   private static RequestConfig buildRequestConfig(
       EmbeddingModelConfig.ConsolidatedWorkloadParams workloadParams,
       EmbeddingServiceConfig.ServiceTier tier) {
+    // shortcut: updateConfig() also lands here and builds a new EntraTokenProvider (one extra
+    // token fetch, the old provider's HttpClient is left to GC); community never calls
+    // updateConfig() at runtime. Reuse the provider when entraId is unchanged if that changes.
     return new RequestConfig(
         URI.create(workloadParams.providerEndpoint().orElse(DEFAULT_ENDPOINT)),
         extractApiKey(workloadParams.credentials()),
         extractAuthHeaderName(workloadParams.credentials()),
         extractForwardDimensions(workloadParams.modelConfig()),
-        extractInputPrefix(workloadParams.modelConfig(), tier));
+        extractInputPrefix(workloadParams.modelConfig(), tier),
+        extractInputType(workloadParams.modelConfig(), tier),
+        extractEntraId(workloadParams.credentials()).map(EntraTokenProvider::new));
+  }
+
+  private static Optional<EmbeddingServiceConfig.EntraIdCredentials> extractEntraId(
+      EmbeddingServiceConfig.EmbeddingCredentials credentials) {
+    if (credentials instanceof EmbeddingServiceConfig.OpenAiEmbeddingCredentials openAiCreds) {
+      return openAiCreds.entraId;
+    }
+    return Optional.empty();
   }
 
   /** Whether this model opts into forwarding the {@code dimensions} field. */
@@ -252,6 +292,15 @@ public class OpenAiCompatClient implements ClientInterface {
       return openAiConfig.inputPrefixForTier(tier);
     }
     return "";
+  }
+
+  /** Query/document {@code input_type} for this tier, or empty when none is set. */
+  private static Optional<String> extractInputType(
+      EmbeddingServiceConfig.ModelConfig modelConfig, EmbeddingServiceConfig.ServiceTier tier) {
+    if (modelConfig instanceof EmbeddingServiceConfig.OpenAiModelConfig openAiConfig) {
+      return openAiConfig.inputTypeForTier(tier);
+    }
+    return Optional.empty();
   }
 
   private static Optional<String> extractApiKey(
@@ -282,13 +331,28 @@ public class OpenAiCompatClient implements ClientInterface {
             .timeout(DEFAULT_TIMEOUT)
             .header("Content-Type", "application/json");
 
-    requestConfig
-        .apiKey()
-        .ifPresent(
-            key ->
-                requestBuilder.header(
-                    requestConfig.authHeaderName(),
-                    formatAuthHeaderValue(key, requestConfig.authHeaderName())));
+    if (requestConfig.tokenProvider().isPresent()) {
+      // checked before fetching a token: no Azure resource lives at the OpenAI default, and an
+      // http endpoint would send the bearer token in plaintext
+      URI endpoint = requestConfig.endpoint();
+      if (!"https".equalsIgnoreCase(endpoint.getScheme())
+          || endpoint.toString().equals(DEFAULT_ENDPOINT)) {
+        throw new EmbeddingProviderNonTransientException(
+            "entraId requires providerEndpoint set to the https URL of the Azure resource, got "
+                + endpoint);
+      }
+      // throws the token provider's transient/non-transient errors straight to the caller
+      requestBuilder.header(
+          DEFAULT_AUTH_HEADER_NAME, "Bearer " + requestConfig.tokenProvider().get().getToken());
+    } else {
+      requestConfig
+          .apiKey()
+          .ifPresent(
+              key ->
+                  requestBuilder.header(
+                      requestConfig.authHeaderName(),
+                      formatAuthHeaderValue(key, requestConfig.authHeaderName())));
+    }
 
     String userAgent =
         this.mongotMetadata
@@ -316,6 +380,7 @@ public class OpenAiCompatClient implements ClientInterface {
         new OpenAiApiSchema.EmbedRequest(
                 this.modelId, prefixedInputs, OpenAiApiSchema.DEFAULT_ENCODING_FORMAT, dimensions)
             .toBson();
+    requestConfig.inputType().ifPresent(type -> body.append("input_type", new BsonString(type)));
 
     return requestBuilder.POST(HttpRequest.BodyPublishers.ofString(body.toJson())).build();
   }
@@ -328,7 +393,10 @@ public class OpenAiCompatClient implements ClientInterface {
   }
 
   private List<VectorOrError> extractVectorsFromResponse(
-      HttpResponse<String> response, List<String> inputs, Optional<String> apiKey)
+      HttpResponse<String> response,
+      List<String> inputs,
+      Optional<String> apiKey,
+      boolean entraIdAuth)
       throws EmbeddingProviderTransientException, HttpTimeoutException {
     int statusCode = response.statusCode();
     if (statusCode == 400 || statusCode == 422) {
@@ -364,11 +432,15 @@ public class OpenAiCompatClient implements ClientInterface {
     if (statusCode == 401 || statusCode == 403) {
       // bad/missing key or no access — retrying won't help, so fail fast instead of burning retries
       this.invalidRequestCounter.increment();
+      String hint =
+          entraIdAuth
+              ? "check that the Entra ID principal has the Cognitive Services User (or Cognitive"
+                  + " Services OpenAI User) role on the resource and that entraId.scope is right"
+              : "check the API key and authHeaderName (Authorization: Bearer vs Azure api-key)";
       throw new EmbeddingProviderNonTransientException(
           String.format(
-              "Authentication failed (HTTP %d): check the API key and authHeaderName"
-                  + " (Authorization: Bearer vs Azure api-key). Response body: %s",
-              statusCode, redactApiKey(response.body(), apiKey)));
+              "Authentication failed (HTTP %d): %s. Response body: %s",
+              statusCode, hint, redactApiKey(response.body(), apiKey)));
     }
     if (statusCode >= 400 && statusCode < 500) {
       // Any other 4xx (e.g. 404 wrong endpoint path, 405, 410) is a permanent misconfiguration:
@@ -425,6 +497,16 @@ public class OpenAiCompatClient implements ClientInterface {
       throw new EmbeddingProviderTransientException(
           "Malformed embedding response: " + redactApiKey(String.valueOf(e.getMessage()), apiKey));
     }
+  }
+
+  /** The credential the request carried, API key or Entra token, to redact from responses. */
+  private static Optional<String> sentCredential(HttpRequest request, RequestConfig config) {
+    return config.tokenProvider().isPresent()
+        ? request
+            .headers()
+            .firstValue(DEFAULT_AUTH_HEADER_NAME)
+            .map(value -> value.substring("Bearer ".length()))
+        : config.apiKey();
   }
 
   /** Redact the API key from error messages: both the {@code Bearer <key>} form and the raw key. */
@@ -537,6 +619,22 @@ public class OpenAiCompatClient implements ClientInterface {
   @VisibleForTesting
   void renewHttpClientAfterConnectionFailureForTesting(Throwable cause, HttpClient culpritClient) {
     renewHttpClientAfterConnectionFailure(cause, culpritClient);
+  }
+
+  // For test only: replaces the Entra token provider built from config (e.g. one with a mock
+  // HttpClient, so token fetches don't hit the embedding client's mock).
+  @VisibleForTesting
+  static void injectTokenProvider(OpenAiCompatClient target, EntraTokenProvider tokenProvider) {
+    RequestConfig current = target.requestConfig;
+    target.requestConfig =
+        new RequestConfig(
+            current.endpoint(),
+            current.apiKey(),
+            current.authHeaderName(),
+            current.forwardDimensions(),
+            current.inputPrefix(),
+            current.inputType(),
+            Optional.of(tokenProvider));
   }
 
   // For test only.
