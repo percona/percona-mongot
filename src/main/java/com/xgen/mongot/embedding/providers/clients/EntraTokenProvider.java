@@ -219,30 +219,24 @@ class EntraTokenProvider {
 
   private CachedToken fetch(long now) {
     @Var Optional<String> secret = Optional.empty();
-    HttpRequest request;
-    try {
-      request =
-          switch (this.credentials.type()) {
-            case CLIENT_SECRET -> {
-              String clientSecret = readClientSecret();
-              secret = Optional.of(clientSecret);
-              yield tokenEndpointRequest("client_secret=" + encode(clientSecret));
-            }
-            case WORKLOAD_IDENTITY -> {
-              String assertion = readFederatedToken();
-              secret = Optional.of(assertion);
-              yield tokenEndpointRequest(
-                  "client_assertion_type="
-                      + encode(JWT_BEARER_ASSERTION_TYPE)
-                      + "&client_assertion="
-                      + encode(assertion));
-            }
-            case MANAGED_IDENTITY -> imdsRequest();
-          };
-    } catch (IOException e) {
-      throw new EmbeddingProviderTransientException(
-          "Failed to read the Entra ID credential file: " + e.getMessage());
-    }
+    HttpRequest request =
+        switch (this.credentials.type()) {
+          case CLIENT_SECRET -> {
+            String clientSecret = readClientSecret();
+            secret = Optional.of(clientSecret);
+            yield tokenEndpointRequest("client_secret=" + encode(clientSecret));
+          }
+          case WORKLOAD_IDENTITY -> {
+            String assertion = readFederatedToken();
+            secret = Optional.of(assertion);
+            yield tokenEndpointRequest(
+                "client_assertion_type="
+                    + encode(JWT_BEARER_ASSERTION_TYPE)
+                    + "&client_assertion="
+                    + encode(assertion));
+          }
+          case MANAGED_IDENTITY -> imdsRequest();
+        };
 
     // sendAsync + get bounds the whole exchange: the request timeout stops at the response
     // headers, so a stalled body would otherwise hold the fetch lock forever
@@ -327,10 +321,17 @@ class EntraTokenProvider {
     }
   }
 
-  private String readFederatedToken() throws IOException {
+  private String readFederatedToken() {
     // the AKS-projected token is short-lived and not owner-only, so no permission check; it is
-    // re-read on every exchange because the kubelet rotates it
-    return Files.readString(Path.of(this.credentials.federatedTokenFile().orElseThrow())).trim();
+    // re-read on every exchange because the kubelet rotates it (an atomic swap, so the file is
+    // never briefly missing: any read error is a misconfiguration, not transient)
+    String path = this.credentials.federatedTokenFile().orElseThrow();
+    try {
+      return Files.readString(Path.of(path)).trim();
+    } catch (IOException e) {
+      throw new EmbeddingProviderNonTransientException(
+          "Invalid entraId.federatedTokenFile: cannot read " + path + ": " + e);
+    }
   }
 
   private HttpRequest tokenEndpointRequest(String credentialParams) {

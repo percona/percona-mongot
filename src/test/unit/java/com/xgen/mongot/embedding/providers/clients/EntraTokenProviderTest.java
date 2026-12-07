@@ -455,6 +455,27 @@ public class EntraTokenProviderTest {
   }
 
   @Test
+  public void getToken_workloadIdentityMissingTokenFile_throwsNonTransient() throws Exception {
+    EntraIdCredentials credentials =
+        new EntraIdCredentials(
+            EntraIdCredentials.Type.WORKLOAD_IDENTITY,
+            Optional.of(TENANT),
+            Optional.of(CLIENT_ID),
+            Optional.empty(),
+            Optional.of("/nonexistent/azure-identity-token"),
+            EntraIdCredentials.DEFAULT_SCOPE);
+    HttpClient client = httpClient(response(200, tokenBody("tok", 3600)));
+    EntraTokenProvider provider = provider(credentials, client);
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(EmbeddingProviderNonTransientException.class, provider::getToken);
+
+    assertThat(e).hasMessageThat().contains("federatedTokenFile");
+    assertThat(e).hasMessageThat().contains("/nonexistent/azure-identity-token");
+    sentRequests(client, 0);
+  }
+
+  @Test
   public void getToken_workloadIdentity_sendsFederatedTokenAsClientAssertion() throws Exception {
     Path tokenFile = Files.createTempFile("federated", ".jwt");
     tokenFile.toFile().deleteOnExit();
