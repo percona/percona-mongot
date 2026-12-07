@@ -44,6 +44,7 @@ import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HexFormat;
@@ -54,7 +55,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -172,6 +175,15 @@ public class BedrockClientTest {
       Supplier<AwsCredentialsProvider> defaultCredentials,
       Supplier<String> defaultRegion,
       SimpleMeterRegistry registry) {
+    return newClient(model, defaultCredentials, defaultRegion, registry, CLOCK);
+  }
+
+  private static BedrockClient newClient(
+      EmbeddingModelConfig model,
+      Supplier<AwsCredentialsProvider> defaultCredentials,
+      Supplier<String> defaultRegion,
+      SimpleMeterRegistry registry,
+      Clock clock) {
     return new BedrockClient(
         model,
         ServiceTier.QUERY,
@@ -180,7 +192,7 @@ public class BedrockClientTest {
         Optional.empty(),
         defaultCredentials,
         defaultRegion,
-        CLOCK);
+        clock);
   }
 
   private static BedrockClient newClient(EmbeddingModelConfig model) {
@@ -189,6 +201,30 @@ public class BedrockClientTest {
         BedrockClientTest::noDefaultCredentials,
         BedrockClientTest::noDefaultRegion,
         new SimpleMeterRegistry());
+  }
+
+  /** A clock the test moves by hand. */
+  private static final class ManualClock extends Clock {
+    private final AtomicReference<Instant> now = new AtomicReference<>(CLOCK.instant());
+
+    void advance(Duration duration) {
+      this.now.updateAndGet(instant -> instant.plus(duration));
+    }
+
+    @Override
+    public Instant instant() {
+      return this.now.get();
+    }
+
+    @Override
+    public ZoneId getZone() {
+      return ZoneOffset.UTC;
+    }
+
+    @Override
+    public Clock withZone(ZoneId zone) {
+      throw new UnsupportedOperationException();
+    }
   }
 
   /** Typed matcher, so stubbing {@code sendAsync} needs no unchecked conversion. */
@@ -434,10 +470,11 @@ public class BedrockClientTest {
   }
 
   @Test
-  public void embed_noDefaultCredentials_nonTransientWithHint() throws Exception {
+  public void embed_noDefaultCredentials_transientUntilGraceRunsOut() throws Exception {
     EmbeddingModelConfig model =
         bedrockModel(
             defaultModelConfig(), BedrockEmbeddingCredentials.defaultChain(), Optional.empty());
+    ManualClock clock = new ManualClock();
     BedrockClient client =
         newClient(
             model,
@@ -445,10 +482,24 @@ public class BedrockClientTest {
               throw new IllegalStateException("Unable to load credentials from any provider");
             },
             BedrockClientTest::noDefaultRegion,
-            new SimpleMeterRegistry());
+            new SimpleMeterRegistry(),
+            clock);
     HttpClient http = httpClientReturning(ok());
     BedrockClient.injectHttpClient(client, http);
 
+    // could be IMDS not answering yet
+    EmbeddingProviderTransientException early =
+        assertThrows(
+            EmbeddingProviderTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+    assertTrue(early.getMessage(), early.getMessage().contains("No AWS credentials found"));
+
+    clock.advance(BedrockClient.DEFAULT_CHAIN_GRACE.minusSeconds(1));
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+
+    clock.advance(Duration.ofSeconds(1));
     EmbeddingProviderNonTransientException e =
         assertThrows(
             EmbeddingProviderNonTransientException.class,
@@ -458,6 +509,47 @@ public class BedrockClientTest {
     assertTrue(e.getMessage(), e.getMessage().contains("credentials.accessKeyId"));
     assertTrue(e.getMessage(), e.getMessage().contains("Unable to load credentials"));
     verify(http, never()).sendAsync(any(HttpRequest.class), anyBodyHandler());
+  }
+
+  @Test
+  public void embed_credentialLookupFailingAfterSuccess_staysTransient() throws Exception {
+    AtomicBoolean reachable = new AtomicBoolean(false);
+    EmbeddingModelConfig model =
+        bedrockModel(
+            defaultModelConfig(), BedrockEmbeddingCredentials.defaultChain(), Optional.empty());
+    AwsCredentialsProvider flaky =
+        () -> {
+          if (!reachable.get()) {
+            throw new IllegalStateException("instance metadata not reachable");
+          }
+          return AwsBasicCredentials.create("AKIDLATER", "later-secret");
+        };
+    ManualClock clock = new ManualClock();
+    BedrockClient client =
+        newClient(
+            model,
+            () -> flaky,
+            BedrockClientTest::noDefaultRegion,
+            new SimpleMeterRegistry(),
+            clock);
+    BedrockClient.injectHttpClient(client, httpClientReturning(ok()));
+
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+    clock.advance(Duration.ofMinutes(4));
+    reachable.set(true);
+    assertTrue(client.embed(List.of("hello"), context(DIMS)).get(0).vector.isPresent());
+
+    // it worked, so a later outage is waited out however long it lasts
+    reachable.set(false);
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+    clock.advance(Duration.ofHours(1));
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
   }
 
   @Test
@@ -480,7 +572,7 @@ public class BedrockClientTest {
     BedrockClient.injectHttpClient(client, http);
 
     assertThrows(
-        EmbeddingProviderNonTransientException.class,
+        EmbeddingProviderTransientException.class,
         () -> client.embed(List.of("hello"), context(DIMS)));
     List<VectorOrError> results = client.embed(List.of("hello"), context(DIMS));
 
@@ -489,12 +581,13 @@ public class BedrockClientTest {
   }
 
   @Test
-  public void embed_noRegion_nonTransientWithHint() throws Exception {
+  public void embed_noRegion_transientUntilGraceRunsOut() throws Exception {
     EmbeddingModelConfig model =
         bedrockModel(
             modelConfig(Optional.of(MODEL_ID), Optional.empty(), Optional.empty()),
             staticKeys(),
             Optional.empty());
+    ManualClock clock = new ManualClock();
     BedrockClient client =
         newClient(
             model,
@@ -502,7 +595,13 @@ public class BedrockClientTest {
             () -> {
               throw new IllegalStateException("Unable to load region from any provider");
             },
-            new SimpleMeterRegistry());
+            new SimpleMeterRegistry(),
+            clock);
+
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+    clock.advance(BedrockClient.DEFAULT_CHAIN_GRACE);
 
     EmbeddingProviderNonTransientException e =
         assertThrows(

@@ -26,6 +26,7 @@ import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -34,6 +35,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
@@ -81,6 +83,10 @@ public class BedrockClient implements ClientInterface {
   /** SigV4 service name; {@code bedrock-runtime} is only the endpoint prefix. */
   private static final String SIGNING_NAME = "bedrock";
 
+  // how long a lookup that never worked is retried before the index fails; long enough for IMDS or
+  // a container credentials endpoint to come up after start
+  @VisibleForTesting static final Duration DEFAULT_CHAIN_GRACE = Duration.ofMinutes(5);
+
   /**
    * Cap on concurrent requests. They all share one HTTP/2 connection, and Bedrock refuses new
    * streams past ~128 ("too many concurrent streams"), which fails the whole batch.
@@ -96,7 +102,8 @@ public class BedrockClient implements ClientInterface {
   private final DistributionSummary inputTokenDistribution;
   private final Supplier<AwsCredentialsProvider> defaultCredentialsProvider;
   private final Supplier<String> defaultRegion;
-  private final Clock signingClock;
+  // SigV4 timestamps and the default-chain grace window; fixed or stepped in tests
+  private final Clock clock;
   private final Semaphore inFlight = new Semaphore(MAX_IN_FLIGHT_REQUESTS);
 
   /**
@@ -145,6 +152,8 @@ public class BedrockClient implements ClientInterface {
   private long lastConnectionFailureRenewalEpochMs;
 
   // the default chains can hit instance metadata, so they are looked up once, on first use
+  private final LookupState regionLookup = new LookupState();
+  private final LookupState credentialsLookup = new LookupState();
   @Nullable private volatile String cachedDefaultRegion;
   @Nullable private volatile AwsCredentialsProvider cachedDefaultCredentialsProvider;
 
@@ -174,7 +183,7 @@ public class BedrockClient implements ClientInterface {
       Optional<MongotMetadata> metadata,
       Supplier<AwsCredentialsProvider> defaultCredentialsProvider,
       Supplier<String> defaultRegion,
-      Clock signingClock) {
+      Clock clock) {
     this.catalogModelName = embeddingModelConfig.name();
     this.userAgent =
         metadata
@@ -184,7 +193,7 @@ public class BedrockClient implements ClientInterface {
     this.inputTokenDistribution = metricsFactory.summary("inputTokenDistribution");
     this.defaultCredentialsProvider = defaultCredentialsProvider;
     this.defaultRegion = defaultRegion;
-    this.signingClock = signingClock;
+    this.clock = clock;
     this.httpClient = newHttpClient();
     this.httpClientCreatedEpochMs = System.currentTimeMillis();
     this.requestConfig = buildRequestConfig(this.catalogModelName, workloadParams);
@@ -405,14 +414,46 @@ public class BedrockClient implements ClientInterface {
     try {
       String region = this.defaultRegion.get();
       this.cachedDefaultRegion = region;
+      this.regionLookup.succeeded();
       return region;
     } catch (RuntimeException e) {
       // the SDK throws SdkClientException when no provider in the chain has a region
-      throw new EmbeddingProviderNonTransientException(
+      throw lookupFailure(
+          this.regionLookup,
           String.format(
               "No AWS region configured for Bedrock model %s: set modelConfig.region in the"
                   + " embedding model catalog, or AWS_REGION in mongot's environment. Cause: %s",
               this.catalogModelName, e.getMessage()));
+    }
+  }
+
+  /**
+   * The SDK reports "nothing configured" and "IMDS / container endpoint didn't answer" the same
+   * way, without a cause. A lookup that has worked before is an outage, so it stays transient and
+   * the index waits at its checkpoint. One that never worked is likely config, so it's retried only
+   * until it has kept failing for {@link #DEFAULT_CHAIN_GRACE}.
+   */
+  private RuntimeException lookupFailure(LookupState lookup, String message) {
+    if (lookup.succeededOnce) {
+      return new EmbeddingProviderTransientException(message);
+    }
+    Instant now = this.clock.instant();
+    Instant since =
+        lookup.failingSince.updateAndGet(previous -> previous == null ? now : previous);
+    if (Duration.between(since, now).compareTo(DEFAULT_CHAIN_GRACE) < 0) {
+      return new EmbeddingProviderTransientException(message);
+    }
+    return new EmbeddingProviderNonTransientException(message);
+  }
+
+  /** One default-chain lookup (region or credentials), for {@link #lookupFailure}. */
+  private static final class LookupState {
+    // when the lookup started failing, if it never worked
+    private final AtomicReference<Instant> failingSince = new AtomicReference<>();
+    private volatile boolean succeededOnce;
+
+    void succeeded() {
+      this.succeededOnce = true;
     }
   }
 
@@ -424,10 +465,13 @@ public class BedrockClient implements ClientInterface {
         this.cachedDefaultCredentialsProvider = provider;
       }
       // the provider caches and refreshes temporary credentials itself
-      return provider.resolveCredentials();
+      AwsCredentials credentials = provider.resolveCredentials();
+      this.credentialsLookup.succeeded();
+      return credentials;
     } catch (RuntimeException e) {
       // the SDK throws SdkClientException listing why each provider in the chain came up empty
-      throw new EmbeddingProviderNonTransientException(
+      throw lookupFailure(
+          this.credentialsLookup,
           String.format(
               "No AWS credentials found for Bedrock model %s: set credentials.accessKeyId and"
                   + " credentials.secretAccessKey (or credentials.apiKey) in the embedding model"
@@ -490,7 +534,7 @@ public class BedrockClient implements ClientInterface {
                     .payload(() -> new ByteArrayInputStream(body))
                     .putProperty(AwsV4FamilyHttpSigner.SERVICE_SIGNING_NAME, SIGNING_NAME)
                     .putProperty(AwsV4HttpSigner.REGION_NAME, region)
-                    .putProperty(HttpSigner.SIGNING_CLOCK, this.signingClock));
+                    .putProperty(HttpSigner.SIGNING_CLOCK, this.clock));
     signed
         .request()
         .headers()
