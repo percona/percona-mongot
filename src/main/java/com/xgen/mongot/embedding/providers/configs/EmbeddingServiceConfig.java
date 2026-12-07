@@ -1247,7 +1247,7 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
 
     /** Bedrock model id to invoke, falling back to the (lowercased) catalog model name. */
     public String modelIdOrDefault(String catalogModelName) {
-      return this.modelId.filter(id -> !id.isBlank()).orElse(catalogModelName);
+      return this.modelId.map(String::trim).filter(id -> !id.isEmpty()).orElse(catalogModelName);
     }
 
     /** Configured region, if a non-blank one is set. */
@@ -1351,6 +1351,9 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
       // batches are only split once they reach batchSize, so 0 would never split
       if (config.batchSize.isPresent() && config.batchSize.get() <= 0) {
         return parser.getContext().handleSemanticError("batchSize must be positive");
+      }
+      if (config.batchTokenLimit.isPresent() && config.batchTokenLimit.get() <= 0) {
+        return parser.getContext().handleSemanticError("batchTokenLimit must be positive");
       }
       return config;
     }

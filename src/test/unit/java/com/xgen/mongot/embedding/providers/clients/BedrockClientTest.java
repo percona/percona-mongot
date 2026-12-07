@@ -47,6 +47,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
+import java.nio.channels.UnresolvedAddressException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1229,6 +1230,23 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_expiredToken_apiKey_nonTransientNamesApiKey() throws Exception {
+    BedrockClient client = newClient(bedrockModel(apiKey(API_KEY)));
+    BedrockClient.injectHttpClient(
+        client,
+        httpClientReturning(
+            response(403, "{\"message\":\"token expired\"}", "ExpiredTokenException")));
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("replace credentials.apiKey"));
+    assertFalse(e.getMessage(), e.getMessage().contains("sessionToken"));
+  }
+
+  @Test
   public void embed_http404_nonTransient() throws Exception {
     BedrockClient client =
         clientReturning(
@@ -1481,6 +1499,102 @@ public class BedrockClientTest {
 
       assertNotSame(failure.toString(), http, client.httpClientForTesting());
     }
+  }
+
+  /** What the JDK client fails with when the host name doesn't resolve. */
+  private static ConnectException unresolvedHost() {
+    ConnectException failure = new ConnectException();
+    failure.initCause(new UnresolvedAddressException());
+    return failure;
+  }
+
+  @Test
+  public void embed_regionalHostNeverResolves_nonTransientAfterGrace() throws Exception {
+    // eu-centrl-1 passes the region check but has no Bedrock host
+    ManualClock clock = new ManualClock();
+    BedrockClient client =
+        newClient(
+            bedrockModel(
+                modelConfig(Optional.of(MODEL_ID), Optional.of("eu-centrl-1"), Optional.empty()),
+                staticKeys(),
+                Optional.empty()),
+            BedrockClientTest::noDefaultCredentials,
+            BedrockClientTest::noDefaultRegion,
+            new SimpleMeterRegistry(),
+            clock);
+    BedrockClient.injectHttpClient(client, httpClientFailing(unresolvedHost()));
+
+    EmbeddingProviderTransientException early =
+        assertThrows(
+            EmbeddingProviderTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+    assertEquals(EmbeddingProviderTransientException.Reason.HTTP_IO_EXCEPTION, early.getReason());
+
+    clock.advance(BedrockClient.DEFAULT_CHAIN_GRACE);
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+    assertTrue(
+        e.getMessage(),
+        e.getMessage().contains("Cannot resolve bedrock-runtime.eu-centrl-1.amazonaws.com"));
+    assertTrue(e.getMessage(), e.getMessage().contains("check that region eu-centrl-1 exists"));
+  }
+
+  @Test
+  public void embed_regionalHostStopsResolvingAfterSuccess_staysTransient() throws Exception {
+    // a DNS outage, not a typo: the host has answered before
+    ManualClock clock = new ManualClock();
+    BedrockClient client =
+        newClient(
+            bedrockModel(staticKeys()),
+            BedrockClientTest::noDefaultCredentials,
+            BedrockClientTest::noDefaultRegion,
+            new SimpleMeterRegistry(),
+            clock);
+    AtomicBoolean resolves = new AtomicBoolean(true);
+    BedrockClient.injectHttpClient(
+        client,
+        httpClient(
+            ignored ->
+                resolves.get()
+                    ? CompletableFuture.completedFuture(ok())
+                    : CompletableFuture.failedFuture(unresolvedHost())));
+
+    client.embed(List.of("hello"), context(DIMS));
+    resolves.set(false);
+    clock.advance(BedrockClient.DEFAULT_CHAIN_GRACE.multipliedBy(2));
+
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+  }
+
+  @Test
+  public void embed_explicitEndpointNeverResolves_staysTransient() throws Exception {
+    // providerEndpoint behaves as for the other providers; only the region-built host is judged
+    ManualClock clock = new ManualClock();
+    BedrockClient client =
+        newClient(
+            bedrockModel(
+                defaultModelConfig(),
+                staticKeys(),
+                Optional.of("https://vpce-123.bedrock-runtime.us-east-1.vpce.amazonaws.com")),
+            BedrockClientTest::noDefaultCredentials,
+            BedrockClientTest::noDefaultRegion,
+            new SimpleMeterRegistry(),
+            clock);
+    BedrockClient.injectHttpClient(client, httpClientFailing(unresolvedHost()));
+
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+    clock.advance(BedrockClient.DEFAULT_CHAIN_GRACE.multipliedBy(2));
+    EmbeddingProviderTransientException e =
+        assertThrows(
+            EmbeddingProviderTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+    assertEquals(EmbeddingProviderTransientException.Reason.HTTP_IO_EXCEPTION, e.getReason());
   }
 
   @Test

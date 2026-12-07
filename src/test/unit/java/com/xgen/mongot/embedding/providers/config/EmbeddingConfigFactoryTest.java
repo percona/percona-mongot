@@ -349,6 +349,24 @@ public class EmbeddingConfigFactoryTest {
   }
 
   @Test
+  public void getModelConfig_bedrock_nonPositiveBatchTokenLimit_throws() {
+    for (int limit : new int[] {0, -1}) {
+      assertThrows(
+          "batchTokenLimit " + limit,
+          BsonParseException.class,
+          () -> modelConfig(tagged("AWS_BEDROCK", "{batchTokenLimit: " + limit + "}")));
+    }
+  }
+
+  @Test
+  public void getModelConfig_bedrock_modelIdTrimmed() throws Exception {
+    BedrockModelConfig config =
+        (BedrockModelConfig)
+            modelConfig(tagged("AWS_BEDROCK", "{modelId: ' amazon.titan-embed-text-v2:0 '}"));
+    assertEquals("amazon.titan-embed-text-v2:0", config.modelIdOrDefault("catalog-name"));
+  }
+
+  @Test
   public void bedrockModelConfig_bsonRoundTrip() throws Exception {
     BedrockModelConfig original =
         new BedrockModelConfig(

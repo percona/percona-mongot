@@ -20,11 +20,13 @@ import io.micrometer.core.instrument.Tags;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import java.nio.channels.UnresolvedAddressException;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
@@ -123,6 +125,8 @@ public class BedrockClient implements ClientInterface {
   private final AtomicLong lastTooLongReportEpochMs = new AtomicLong();
   private final AtomicLong lastThrottleLogEpochMs = new AtomicLong();
   private final AtomicLong unloggedThrottles = new AtomicLong();
+  private final AtomicLong lastBatchFailureLogEpochMs = new AtomicLong();
+  private final AtomicLong unloggedFailedBatches = new AtomicLong();
   private volatile String lastTooLongSeenIn = "";
 
   /**
@@ -145,7 +149,9 @@ public class BedrockClient implements ClientInterface {
       Optional<AwsCredentials> credentials,
       // from the default chain, which renews temporary credentials; catalog keys never change
       boolean refreshableCredentials,
-      String region) {
+      String region,
+      // the host is built from the region, not taken from providerEndpoint
+      boolean regionalEndpoint) {
 
     /** Secrets that must not leak into logs or error messages. */
     List<String> secrets() {
@@ -173,6 +179,8 @@ public class BedrockClient implements ClientInterface {
   // the default chains can hit instance metadata, so they are looked up once, on first use
   private final LookupState regionLookup = new LookupState();
   private final LookupState credentialsLookup = new LookupState();
+  // replaced when the region or endpoint changes, see updateConfig
+  private volatile LookupState regionalHostLookup = new LookupState();
   @Nullable private volatile String cachedDefaultRegion;
   @Nullable private volatile AwsCredentialsProvider cachedDefaultCredentialsProvider;
 
@@ -321,7 +329,8 @@ public class BedrockClient implements ClientInterface {
         continue;
       }
       try {
-        Embedded embedded = toResult(await(sent.get(), pending), context, target, secrets);
+        Embedded embedded =
+            toResult(await(sent.get(), pending, target), context, target, secrets);
         results.add(embedded.result());
         inputTokens += embedded.inputTokens();
       } catch (EmbeddingProviderNonTransientException e) {
@@ -333,15 +342,21 @@ public class BedrockClient implements ClientInterface {
       }
     }
     if (failed > 0) {
-      // one line per batch; the retry loop logs the exception with its stack trace
-      Exception first =
-          nonTransient.isPresent() ? nonTransient.get() : transientFailure.orElseThrow();
-      LOG.warn(
-          "{} of {} Bedrock requests for model {} failed, first: {}",
-          failed,
-          inputs.size(),
-          this.catalogModelName,
-          first.getMessage());
+      // the retry loop logs every attempt's exception already, so this is a periodic summary
+      long failedBatches = this.unloggedFailedBatches.incrementAndGet();
+      if (dueForLog(this.lastBatchFailureLogEpochMs)) {
+        this.unloggedFailedBatches.addAndGet(-failedBatches);
+        Exception first =
+            nonTransient.isPresent() ? nonTransient.get() : transientFailure.orElseThrow();
+        LOG.warn(
+            "{} Bedrock batch(es) for model {} failed since the last report, latest: {} of {}"
+                + " requests failed, first: {}",
+            failedBatches,
+            this.catalogModelName,
+            failed,
+            inputs.size(),
+            first.getMessage());
+      }
     }
     // a non-transient failure (bad credentials, unknown model) won't get better on retry
     if (nonTransient.isPresent()) {
@@ -463,7 +478,14 @@ public class BedrockClient implements ClientInterface {
 
   @Override
   public void updateConfig(EmbeddingModelConfig.ConsolidatedWorkloadParams workloadParams) {
-    this.requestConfig = buildRequestConfig(this.catalogModelName, workloadParams);
+    RequestConfig previous = this.requestConfig;
+    RequestConfig updated = buildRequestConfig(this.catalogModelName, workloadParams);
+    this.requestConfig = updated;
+    if (!previous.region().equals(updated.region())
+        || !previous.endpoint().equals(updated.endpoint())) {
+      // a new host has to prove itself again
+      this.regionalHostLookup = new LookupState();
+    }
   }
 
   @VisibleForTesting
@@ -546,7 +568,13 @@ public class BedrockClient implements ClientInterface {
             ? Optional.of(config.staticCredentials().orElseGet(this::resolveDefaultCredentials))
             : Optional.empty();
     boolean refreshableCredentials = sigV4 && config.staticCredentials().isEmpty();
-    return new Target(uri, config.apiKey(), credentials, refreshableCredentials, region);
+    return new Target(
+        uri,
+        config.apiKey(),
+        credentials,
+        refreshableCredentials,
+        region,
+        config.endpoint().isEmpty());
   }
 
   @VisibleForTesting
@@ -595,19 +623,27 @@ public class BedrockClient implements ClientInterface {
    * until it has kept failing for {@link #DEFAULT_CHAIN_GRACE}.
    */
   private RuntimeException lookupFailure(LookupState lookup, String message) {
+    return lookupFailure(lookup, message, EmbeddingProviderTransientException.Reason.UNKNOWN);
+  }
+
+  private RuntimeException lookupFailure(
+      LookupState lookup, String message, EmbeddingProviderTransientException.Reason reason) {
     if (lookup.succeededOnce) {
-      return new EmbeddingProviderTransientException(message);
+      return new EmbeddingProviderTransientException(message, reason);
     }
     Instant now = this.clock.instant();
     Instant since =
         lookup.failingSince.updateAndGet(previous -> previous == null ? now : previous);
     if (Duration.between(since, now).compareTo(DEFAULT_CHAIN_GRACE) < 0) {
-      return new EmbeddingProviderTransientException(message);
+      return new EmbeddingProviderTransientException(message, reason);
     }
     return new EmbeddingProviderNonTransientException(message);
   }
 
-  /** One default-chain lookup (region or credentials), for {@link #lookupFailure}. */
+  /**
+   * One lookup that may be config or may be an outage (default-chain region or credentials, the
+   * regional host name), for {@link #lookupFailure}.
+   */
   private static final class LookupState {
     // when the lookup started failing, if it never worked
     private final AtomicReference<Instant> failingSince = new AtomicReference<>();
@@ -734,10 +770,14 @@ public class BedrockClient implements ClientInterface {
    * Wait for one response. Transport failures surface as transient exceptions; an interrupt cancels
    * the rest of the batch.
    */
-  private HttpResponse<String> await(Sent sent, List<Optional<Sent>> batch) {
+  private HttpResponse<String> await(Sent sent, List<Optional<Sent>> batch, Target target) {
     HttpClient clientForRequest = sent.client();
     try {
-      return sent.response().get();
+      HttpResponse<String> response = sent.response().get();
+      if (target.regionalEndpoint()) {
+        this.regionalHostLookup.succeeded();
+      }
+      return response;
     } catch (InterruptedException e) {
       cancelAll(batch);
       Thread.currentThread().interrupt();
@@ -749,6 +789,21 @@ public class BedrockClient implements ClientInterface {
           e, EmbeddingProviderTransientException.Reason.THREAD_INTERRUPTED);
     } catch (ExecutionException e) {
       Throwable cause = e.getCause() == null ? e : e.getCause();
+      if (target.regionalEndpoint() && isUnresolvedHost(cause)) {
+        // A region of the right shape that doesn't exist (eu-centrl-1) never resolves. Treated
+        // like a default-chain lookup so the index fails instead of waiting forever, while a DNS
+        // outage on a host that has answered before stays transient.
+        throw lookupFailure(
+            this.regionalHostLookup,
+            String.format(
+                "Cannot resolve %s for Bedrock model %s: check that region %s exists and has"
+                    + " Bedrock (%s)",
+                target.uri().getHost(),
+                this.catalogModelName,
+                target.region(),
+                cause),
+            EmbeddingProviderTransientException.Reason.HTTP_IO_EXCEPTION);
+      }
       if (cause instanceof HttpTimeoutException) {
         if (cause instanceof HttpConnectTimeoutException) {
           renewHttpClientAfterConnectionFailure(cause, clientForRequest);
@@ -763,6 +818,16 @@ public class BedrockClient implements ClientInterface {
       throw new EmbeddingProviderTransientException(
           cause, EmbeddingProviderTransientException.Reason.HTTP_IO_EXCEPTION);
     }
+  }
+
+  /** The JDK client reports an unknown host as ConnectException caused by this. */
+  private static boolean isUnresolvedHost(Throwable failure) {
+    for (@Var Throwable t = failure; t != null; t = t.getCause()) {
+      if (t instanceof UnresolvedAddressException || t instanceof UnknownHostException) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** One input's outcome plus the tokens Bedrock counted for it. */
@@ -878,13 +943,15 @@ public class BedrockClient implements ClientInterface {
           httpStatus);
     }
     if (errorType.startsWith("ExpiredToken")) {
-      // a sessionToken from the catalog stays expired however often it is retried
+      // a sessionToken or API key from the catalog stays expired however often it is retried
       this.invalidRequestCounter.increment();
       throw new EmbeddingProviderNonTransientException(
           "AWS credentials expired ("
               + detail
-              + "): replace the temporary accessKeyId, secretAccessKey and sessionToken in the"
-              + " embedding model catalog");
+              + (target.apiKey().isPresent()
+                  ? "): replace credentials.apiKey in the embedding model catalog"
+                  : "): replace the temporary accessKeyId, secretAccessKey and sessionToken in the"
+                      + " embedding model catalog"));
     }
     if (statusCode == 401 || statusCode == 403) {
       this.invalidRequestCounter.increment();
@@ -909,7 +976,8 @@ public class BedrockClient implements ClientInterface {
       throw new EmbeddingProviderNonTransientException(
           "Got client error (" + detail + "): check modelId, region and providerEndpoint");
     }
-    // 5xx: InternalServerException, ServiceUnavailableException, ModelNotReadyException
+    // 5xx: InternalServerException, ServiceUnavailableException. ModelNotReadyException is a 429
+    // and retried as a rate limit above.
     throw new EmbeddingProviderTransientException(
         "Got non OK status (" + detail + ")",
         EmbeddingProviderTransientException.Reason.HTTP_NON_OK_STATUS,

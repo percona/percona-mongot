@@ -5,9 +5,9 @@ import com.xgen.mongot.util.bson.Vector;
 import com.xgen.mongot.util.bson.parser.BsonDocumentBuilder;
 import com.xgen.mongot.util.bson.parser.DocumentEncodable;
 import com.xgen.mongot.util.bson.parser.Field;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
-import java.util.Set;
 import java.util.regex.Pattern;
 import org.bson.BSONException;
 import org.bson.BsonArray;
@@ -25,8 +25,8 @@ import org.bson.json.JsonParseException;
  */
 public class BedrockApiSchema {
 
-  /** Values Titan Text Embeddings V2 accepts for {@code dimensions}. */
-  public static final Set<Integer> TITAN_DIMENSIONS = Set.of(256, 512, 1024);
+  /** Values Titan Text Embeddings V2 accepts for {@code dimensions}, ascending. */
+  public static final List<Integer> TITAN_DIMENSIONS = List.of(256, 512, 1024);
 
   /** What Titan produces when {@code dimensions} isn't sent. */
   public static final int TITAN_DEFAULT_DIMENSIONS = 1024;

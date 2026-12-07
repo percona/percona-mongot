@@ -13,6 +13,7 @@ import com.xgen.mongot.index.definition.VectorAutoEmbedFieldDefinition;
 import com.xgen.mongot.index.definition.VectorAutoEmbedFieldSpecification;
 import com.xgen.mongot.index.definition.VectorIndexDefinition;
 import com.xgen.mongot.index.definition.VectorIndexFieldDefinition;
+import com.xgen.mongot.index.definition.quantization.VectorAutoEmbedQuantization;
 import com.xgen.mongot.util.FieldPath;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -143,9 +144,9 @@ public class AutoEmbeddingIndexValidator {
   }
 
   /**
-   * Rejects a {@code numDimensions} the embedding model does not support. Otherwise every embedding
-   * request fails with HTTP 400 and the index retries forever instead of failing. Models whose
-   * config lists no {@code supportedDimensions} accept any value.
+   * Rejects a {@code numDimensions} or {@code quantization} the embedding model does not support.
+   * Otherwise the index is created and only fails, or retries forever, once it starts embedding.
+   * Models whose config lists no supported values accept any.
    */
   private static void validateSupportedDimensions(
       FieldPath path, VectorAutoEmbedFieldSpecification specification)
@@ -162,6 +163,21 @@ public class AutoEmbeddingIndexValidator {
               path,
               specification.modelName(),
               supportedDimensions.get()));
+    }
+    Optional<List<VectorAutoEmbedQuantization>> supportedQuantizations =
+        EmbeddingModelCatalog.getSupportedQuantizations(specification.modelName());
+    if (supportedQuantizations.isPresent()
+        && !supportedQuantizations.get().contains(specification.autoEmbedQuantization())) {
+      throw new InvalidIndexDefinitionException(
+          String.format(
+              "quantization %s for autoEmbed path \"%s\" is not supported by model %s."
+                  + " Supported values: %s.",
+              specification.autoEmbedQuantization().getName(),
+              path,
+              specification.modelName(),
+              supportedQuantizations.get().stream()
+                  .map(VectorAutoEmbedQuantization::getName)
+                  .toList()));
     }
   }
 
