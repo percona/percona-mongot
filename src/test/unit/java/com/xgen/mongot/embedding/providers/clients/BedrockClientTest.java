@@ -837,6 +837,57 @@ public class BedrockClientTest {
     verify(http, times(inputCount)).sendAsync(any(HttpRequest.class), anyBodyHandler());
   }
 
+  @Test
+  public void embed_requestWaitingForPermit_signedLateAndSentOnCurrentClient() throws Exception {
+    ManualClock clock = new ManualClock();
+    BedrockClient client =
+        newClient(
+            bedrockModel(staticKeys()),
+            BedrockClientTest::noDefaultCredentials,
+            BedrockClientTest::noDefaultRegion,
+            new SimpleMeterRegistry(),
+            clock);
+    // the first client holds every response until the test lets one go
+    List<CompletableFuture<HttpResponse<String>>> held = new ArrayList<>();
+    CountDownLatch allHeld = new CountDownLatch(BedrockClient.MAX_IN_FLIGHT_REQUESTS);
+    HttpClient first = mock(HttpClient.class);
+    doAnswer(
+            invocation -> {
+              CompletableFuture<HttpResponse<String>> response = new CompletableFuture<>();
+              synchronized (held) {
+                held.add(response);
+              }
+              allHeld.countDown();
+              return response;
+            })
+        .when(first)
+        .sendAsync(any(HttpRequest.class), anyBodyHandler());
+    doReturn(true).when(first).awaitTermination(any(Duration.class));
+    BedrockClient.injectHttpClient(client, first);
+    List<String> inputs = new ArrayList<>();
+    for (int i = 0; i <= BedrockClient.MAX_IN_FLIGHT_REQUESTS; i++) {
+      inputs.add("text " + i);
+    }
+
+    CompletableFuture<List<VectorOrError>> batch =
+        CompletableFuture.supplyAsync(() -> client.embed(inputs, context(DIMS)));
+    assertTrue(allHeld.await(10, TimeUnit.SECONDS));
+    // the last input now waits for a permit; meanwhile time passes and the client is renewed
+    clock.advance(Duration.ofMinutes(10));
+    HttpClient renewed = httpClientReturning(ok());
+    BedrockClient.injectHttpClient(client, renewed);
+    HttpResponse<String> okResponse = ok();
+    synchronized (held) {
+      held.forEach(response -> response.complete(okResponse));
+    }
+    List<VectorOrError> results = batch.get(10, TimeUnit.SECONDS);
+
+    assertTrue(results.stream().allMatch(result -> result.vector.isPresent()));
+    captureRequests(first, BedrockClient.MAX_IN_FLIGHT_REQUESTS)
+        .forEach(request -> assertEquals("20261112T101530Z", header(request, "X-Amz-Date")));
+    assertEquals("20261112T102530Z", header(captureRequest(renewed), "X-Amz-Date"));
+  }
+
   // ---- response handling ----
 
   @Test

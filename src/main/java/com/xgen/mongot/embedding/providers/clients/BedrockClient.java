@@ -241,24 +241,11 @@ public class BedrockClient implements ClientInterface {
         context.database(),
         context.collectionName());
 
-    // build (and sign) everything first, so a bad request fails before anything is on the wire
-    List<Optional<HttpRequest>> requests =
-        inputs.stream()
-            .map(
-                input ->
-                    input.isEmpty()
-                        ? Optional.<HttpRequest>empty()
-                        : Optional.of(
-                            buildRequest(input, context.outputDimension(), config, target)))
-            .toList();
-
     renewHttpClientIfStale();
-    HttpClient clientForRequest = this.httpClient;
     // empty inputs get no request
-    List<Optional<CompletableFuture<HttpResponse<String>>>> pending =
-        new ArrayList<>(requests.size());
-    for (Optional<HttpRequest> request : requests) {
-      if (request.isEmpty()) {
+    List<Optional<Sent>> pending = new ArrayList<>(inputs.size());
+    for (String input : inputs) {
+      if (input.isEmpty()) {
         pending.add(Optional.empty());
         continue;
       }
@@ -270,7 +257,20 @@ public class BedrockClient implements ClientInterface {
         throw new EmbeddingProviderTransientException(
             e, EmbeddingProviderTransientException.Reason.THREAD_INTERRUPTED);
       }
-      pending.add(Optional.of(send(clientForRequest, request.get())));
+      // Sign only now: a request can wait for a permit longer than the ~5 minutes a SigV4
+      // signature is accepted. Bad credentials still fail on the first one, before anything is
+      // sent.
+      HttpRequest request;
+      try {
+        request = buildRequest(input, context.outputDimension(), config, target);
+      } catch (RuntimeException e) {
+        this.inFlight.release();
+        cancelAll(pending);
+        throw e;
+      }
+      // read it per request: another thread may have renewed it while this one waited
+      HttpClient client = this.httpClient;
+      pending.add(Optional.of(new Sent(send(client, request), client)));
     }
 
     // Wait for every request before failing: a batch is retried as a whole, and bailing out on the
@@ -279,14 +279,13 @@ public class BedrockClient implements ClientInterface {
     @Var long inputTokens = 0;
     @Var Optional<EmbeddingProviderNonTransientException> nonTransient = Optional.empty();
     @Var Optional<EmbeddingProviderTransientException> transientFailure = Optional.empty();
-    for (Optional<CompletableFuture<HttpResponse<String>>> future : pending) {
-      if (future.isEmpty()) {
+    for (Optional<Sent> sent : pending) {
+      if (sent.isEmpty()) {
         results.add(VectorOrError.EMPTY_INPUT_ERROR);
         continue;
       }
       try {
-        Embedded embedded =
-            toResult(await(future.get(), pending, clientForRequest), context, target, secrets);
+        Embedded embedded = toResult(await(sent.get(), pending), context, target, secrets);
         results.add(embedded.result());
         inputTokens += embedded.inputTokens();
       } catch (EmbeddingProviderNonTransientException e) {
@@ -562,20 +561,21 @@ public class BedrockClient implements ClientInterface {
     return future;
   }
 
-  private static void cancelAll(List<Optional<CompletableFuture<HttpResponse<String>>>> batch) {
-    batch.forEach(other -> other.ifPresent(request -> request.cancel(true)));
+  /** A request on the wire and the client that sent it, to blame on a connection failure. */
+  private record Sent(CompletableFuture<HttpResponse<String>> response, HttpClient client) {}
+
+  private static void cancelAll(List<Optional<Sent>> batch) {
+    batch.forEach(other -> other.ifPresent(sent -> sent.response().cancel(true)));
   }
 
   /**
    * Wait for one response. Transport failures surface as transient exceptions; an interrupt cancels
    * the rest of the batch.
    */
-  private HttpResponse<String> await(
-      CompletableFuture<HttpResponse<String>> future,
-      List<Optional<CompletableFuture<HttpResponse<String>>>> batch,
-      HttpClient clientForRequest) {
+  private HttpResponse<String> await(Sent sent, List<Optional<Sent>> batch) {
+    HttpClient clientForRequest = sent.client();
     try {
-      return future.get();
+      return sent.response().get();
     } catch (InterruptedException e) {
       cancelAll(batch);
       Thread.currentThread().interrupt();
