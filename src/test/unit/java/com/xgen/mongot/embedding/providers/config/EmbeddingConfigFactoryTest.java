@@ -7,6 +7,8 @@ import static org.junit.Assert.assertTrue;
 
 import com.xgen.mongot.embedding.providers.configs.EmbeddingConfigFactory;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.BedrockEmbeddingCredentials;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.BedrockModelConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EmbeddingCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EmbeddingProvider;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.HuggingFaceEmbeddingCredentials;
@@ -70,10 +72,121 @@ public class EmbeddingConfigFactoryTest {
   }
 
   @Test
-  public void getCredentials_unsupportedProviders_throw() {
-    for (String provider : new String[] {"AWS_BEDROCK", "COHERE"}) {
-      assertThrows(IllegalStateException.class, () -> credentials(tagged(provider, "{}")));
+  public void getCredentials_bedrockStaticKeys() throws Exception {
+    BedrockEmbeddingCredentials creds =
+        (BedrockEmbeddingCredentials)
+            credentials(
+                tagged(
+                    "AWS_BEDROCK",
+                    "{accessKeyId: 'AKID', secretAccessKey: 'secret', sessionToken: 'token'}"));
+    assertEquals(
+        new BedrockEmbeddingCredentials(
+            Optional.of("AKID"), Optional.of("secret"), Optional.of("token"), Optional.empty()),
+        creds);
+    assertEquals(EmbeddingProvider.AWS_BEDROCK, creds.getCredentialProvider());
+    assertTrue(creds.hasStaticKeys());
+    assertFalse(creds.hasApiKey());
+    assertEquals(Optional.of("token"), creds.configuredSessionToken());
+  }
+
+  @Test
+  public void getCredentials_bedrockApiKey() throws Exception {
+    BedrockEmbeddingCredentials creds =
+        (BedrockEmbeddingCredentials) credentials(tagged("AWS_BEDROCK", "{apiKey: 'bedrock-key'}"));
+    assertTrue(creds.hasApiKey());
+    assertFalse(creds.hasStaticKeys());
+    assertEquals(Optional.of("bedrock-key"), creds.apiKey);
+  }
+
+  @Test
+  public void getCredentials_bedrockEmpty_isDefaultChain() throws Exception {
+    BedrockEmbeddingCredentials creds =
+        (BedrockEmbeddingCredentials) credentials(tagged("AWS_BEDROCK", "{}"));
+    assertEquals(BedrockEmbeddingCredentials.defaultChain(), creds);
+    assertFalse(creds.hasStaticKeys());
+    assertFalse(creds.hasApiKey());
+    assertEquals(Optional.empty(), creds.configuredSessionToken());
+  }
+
+  @Test
+  public void getCredentials_bedrockInconsistentFields_throw() {
+    for (String json :
+        new String[] {
+          "{accessKeyId: 'AKID'}",
+          "{secretAccessKey: 'secret'}",
+          "{accessKeyId: 'AKID', secretAccessKey: '  '}",
+          "{sessionToken: 'token'}",
+          "{apiKey: 'bedrock-key', accessKeyId: 'AKID', secretAccessKey: 'secret'}"
+        }) {
+      assertThrows(
+          json, BsonParseException.class, () -> credentials(tagged("AWS_BEDROCK", json)));
     }
+  }
+
+  @Test
+  public void bedrockCredentials_bsonRoundTrip() throws Exception {
+    BedrockEmbeddingCredentials original =
+        new BedrockEmbeddingCredentials(
+            Optional.of("AKID"), Optional.of("secret"), Optional.of("token"), Optional.empty());
+    BsonDocument doc = original.toBson();
+    doc.put("_provider", new BsonString("AWS_BEDROCK"));
+    assertEquals(original, credentials(doc));
+    assertEquals(original.hashCode(), credentials(doc).hashCode());
+  }
+
+  @Test
+  public void bedrockCredentials_copySanitized_hidesEverySecret() {
+    BedrockEmbeddingCredentials keys =
+        new BedrockEmbeddingCredentials(
+            Optional.of("AKID"), Optional.of("secret"), Optional.of("token"), Optional.empty());
+    assertEquals(
+        new BedrockEmbeddingCredentials(
+            Optional.of("***"), Optional.of("***"), Optional.of("***"), Optional.empty()),
+        keys.copySanitized("***"));
+
+    BedrockEmbeddingCredentials apiKey =
+        new BedrockEmbeddingCredentials(
+            Optional.empty(), Optional.empty(), Optional.empty(), Optional.of("bedrock-key"));
+    assertEquals(
+        new BedrockEmbeddingCredentials(
+            Optional.empty(), Optional.empty(), Optional.empty(), Optional.of("***")),
+        apiKey.copySanitized("***"));
+    // nothing to hide, and no placeholder invented for fields that were never set
+    assertEquals(
+        BedrockEmbeddingCredentials.defaultChain(),
+        BedrockEmbeddingCredentials.defaultChain().copySanitized("***"));
+  }
+
+  @Test
+  public void bedrockCredentials_uuidSeparatesPrincipals() {
+    BedrockEmbeddingCredentials first =
+        new BedrockEmbeddingCredentials(
+            Optional.of("AKID1"), Optional.of("secret"), Optional.empty(), Optional.empty());
+    BedrockEmbeddingCredentials sameKeyOtherSecret =
+        new BedrockEmbeddingCredentials(
+            Optional.of("AKID1"), Optional.of("rotated"), Optional.empty(), Optional.empty());
+    BedrockEmbeddingCredentials second =
+        new BedrockEmbeddingCredentials(
+            Optional.of("AKID2"), Optional.of("secret"), Optional.empty(), Optional.empty());
+    BedrockEmbeddingCredentials apiKey =
+        new BedrockEmbeddingCredentials(
+            Optional.empty(), Optional.empty(), Optional.empty(), Optional.of("bedrock-key"));
+
+    assertEquals(first.getCredentialsUuID(), sameKeyOtherSecret.getCredentialsUuID());
+    assertFalse(first.getCredentialsUuID().equals(second.getCredentialsUuID()));
+    assertFalse(first.getCredentialsUuID().equals(apiKey.getCredentialsUuID()));
+    assertEquals(
+        BedrockEmbeddingCredentials.defaultChain().getCredentialsUuID(),
+        BedrockEmbeddingCredentials.defaultChain().getCredentialsUuID());
+    assertFalse(
+        BedrockEmbeddingCredentials.defaultChain()
+            .getCredentialsUuID()
+            .equals(first.getCredentialsUuID()));
+  }
+
+  @Test
+  public void getCredentials_unsupportedProviders_throw() {
+    assertThrows(IllegalStateException.class, () -> credentials(tagged("COHERE", "{}")));
   }
 
   @Test
@@ -141,10 +254,96 @@ public class EmbeddingConfigFactoryTest {
   }
 
   @Test
-  public void getModelConfig_unsupportedProviders_throw() {
-    for (String provider : new String[] {"AWS_BEDROCK", "COHERE"}) {
-      assertThrows(IllegalStateException.class, () -> modelConfig(tagged(provider, "{}")));
+  public void getModelConfig_bedrock_allFields() throws Exception {
+    ModelConfig config =
+        modelConfig(
+            tagged(
+                "AWS_BEDROCK",
+                "{modelId: 'amazon.titan-embed-text-v2:0', region: 'eu-west-1',"
+                    + " outputDimensions: 512, batchSize: 4, batchTokenLimit: 5000,"
+                    + " quantization: 'float', normalize: false}"));
+    assertEquals(
+        new BedrockModelConfig(
+            Optional.of("amazon.titan-embed-text-v2:0"),
+            Optional.of("eu-west-1"),
+            Optional.of(512),
+            Optional.of(4),
+            Optional.of(5000),
+            Optional.of(VectorAutoEmbedQuantization.FLOAT),
+            Optional.of(false)),
+        config);
+    assertEquals(EmbeddingProvider.AWS_BEDROCK, config.getModelProvider());
+  }
+
+  @Test
+  public void getModelConfig_bedrock_defaults() throws Exception {
+    BedrockModelConfig config = (BedrockModelConfig) modelConfig(tagged("AWS_BEDROCK", "{}"));
+    assertEquals(8, config.getBatchSize());
+    assertEquals(65_536, config.getBatchTokenLimit());
+    assertEquals(1024, config.getOutputDimensions());
+    assertEquals(Optional.empty(), config.getConfiguredOutputDimensions());
+    assertEquals(
+        Optional.of(VectorAutoEmbedQuantization.FLOAT), config.getConfiguredQuantization());
+    assertEquals(Optional.empty(), config.getConfiguredSimilarityByQuantization());
+    assertEquals(Optional.empty(), config.configuredRegion());
+    assertEquals("titan-embed-text-v2", config.modelIdOrDefault("titan-embed-text-v2"));
+  }
+
+  @Test
+  public void getModelConfig_bedrock_blankRegionAndModelId_treatedAsUnset() throws Exception {
+    BedrockModelConfig config =
+        (BedrockModelConfig) modelConfig(tagged("AWS_BEDROCK", "{modelId: ' ', region: '  '}"));
+    assertEquals(Optional.empty(), config.configuredRegion());
+    assertEquals("catalog-name", config.modelIdOrDefault("catalog-name"));
+  }
+
+  @Test
+  public void getModelConfig_bedrock_invalidQuantization_throws() {
+    assertThrows(
+        BsonParseException.class,
+        () -> modelConfig(tagged("AWS_BEDROCK", "{quantization: 'bogus'}")));
+  }
+
+  @Test
+  public void getModelConfig_bedrock_unsupportedDimensions_throws() {
+    for (int dimensions : new int[] {0, 384, 768, 1536}) {
+      assertThrows(
+          "outputDimensions " + dimensions,
+          BsonParseException.class,
+          () -> modelConfig(tagged("AWS_BEDROCK", "{outputDimensions: " + dimensions + "}")));
     }
+  }
+
+  @Test
+  public void getModelConfig_bedrock_nonPositiveBatchSize_throws() {
+    for (int batchSize : new int[] {0, -1}) {
+      assertThrows(
+          "batchSize " + batchSize,
+          BsonParseException.class,
+          () -> modelConfig(tagged("AWS_BEDROCK", "{batchSize: " + batchSize + "}")));
+    }
+  }
+
+  @Test
+  public void bedrockModelConfig_bsonRoundTrip() throws Exception {
+    BedrockModelConfig original =
+        new BedrockModelConfig(
+            Optional.of("amazon.titan-embed-text-v2:0"),
+            Optional.of("us-east-1"),
+            Optional.of(256),
+            Optional.of(8),
+            Optional.of(65_536),
+            Optional.of(VectorAutoEmbedQuantization.FLOAT),
+            Optional.of(true));
+    BsonDocument doc = original.toBson();
+    doc.put("_provider", new BsonString("AWS_BEDROCK"));
+    assertEquals(original, modelConfig(doc));
+    assertEquals(original.hashCode(), modelConfig(doc).hashCode());
+  }
+
+  @Test
+  public void getModelConfig_unsupportedProviders_throw() {
+    assertThrows(IllegalStateException.class, () -> modelConfig(tagged("COHERE", "{}")));
   }
 
   @Test

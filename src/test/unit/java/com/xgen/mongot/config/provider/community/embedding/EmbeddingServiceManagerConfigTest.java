@@ -9,6 +9,8 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.BedrockEmbeddingCredentials;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.BedrockModelConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EmbeddingProvider;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.HuggingFaceEmbeddingCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.HuggingFaceModelConfig;
@@ -277,12 +279,16 @@ public class EmbeddingServiceManagerConfigTest {
     }
   }
 
+  private static String shippedHuggingFaceExample() throws Exception {
+    return shippedExample("bge-small-en-v1.5");
+  }
+
   /**
-   * Uncomments the shipped catalog's Hugging Face example, so this test can't drift from the
+   * Uncomments one of the shipped catalog's commented examples, so the tests can't drift from the
    * template users copy. The block starts at its {@code # - modelName:} line and runs while lines
    * stay commented.
    */
-  private static String shippedHuggingFaceExample() throws Exception {
+  private static String shippedExample(String modelName) throws Exception {
     String catalog;
     try (InputStream in =
         EmbeddingServiceManagerConfigTest.class
@@ -292,8 +298,8 @@ public class EmbeddingServiceManagerConfigTest {
       catalog = new String(in.readAllBytes(), StandardCharsets.UTF_8);
     }
     List<String> lines = List.of(catalog.split("\n"));
-    int start = lines.indexOf("  # - modelName: bge-small-en-v1.5");
-    assertTrue("Hugging Face example block not found in the shipped catalog", start >= 0);
+    int start = lines.indexOf("  # - modelName: " + modelName);
+    assertTrue(modelName + " example block not found in the shipped catalog", start >= 0);
     List<String> block = new ArrayList<>();
     for (String line : lines.subList(start, lines.size())) {
       if (!line.startsWith("  # ")) {
@@ -753,5 +759,147 @@ public class EmbeddingServiceManagerConfigTest {
         System.setProperty(EmbeddingServiceManagerConfig.MODEL_CONFIG_FILE_PROPERTY, previous);
       }
     }
+  }
+
+  @Test
+  public void loadEmbeddingServiceConfig_bedrockShippedExample_parsesEndToEnd() throws Exception {
+    String catalog =
+        shippedExample("titan-embed-text-v2")
+            .replace("\"<your-aws-access-key-id>\"", "\"AKIDEXAMPLE\"")
+            .replace("\"<your-aws-secret-access-key>\"", "\"test-secret\"");
+
+    Optional<EmbeddingServiceManagerConfig> result = loadCatalog(catalog);
+
+    assertTrue("Expected the Bedrock catalog example to load", result.isPresent());
+    assertEquals(1, result.get().configs().size());
+    EmbeddingServiceConfig bedrock = result.get().configs().get(0);
+    assertEquals(EmbeddingProvider.AWS_BEDROCK, bedrock.embeddingProvider);
+    assertEquals("titan-embed-text-v2", bedrock.modelName);
+
+    BedrockModelConfig modelConfig = (BedrockModelConfig) bedrock.embeddingConfig.modelConfigBase;
+    assertEquals(Optional.of("amazon.titan-embed-text-v2:0"), modelConfig.modelId);
+    assertEquals(Optional.of("us-east-1"), modelConfig.configuredRegion());
+    assertEquals(Optional.of(1024), modelConfig.outputDimensions);
+    assertEquals(8, modelConfig.getBatchSize());
+    assertEquals(65_536, modelConfig.getBatchTokenLimit());
+    assertEquals(Optional.empty(), bedrock.embeddingConfig.providerEndpoint);
+
+    BedrockEmbeddingCredentials creds =
+        (BedrockEmbeddingCredentials) bedrock.embeddingConfig.credentialsBase;
+    assertEquals(Optional.of("AKIDEXAMPLE"), creds.accessKeyId);
+    assertEquals(Optional.of("test-secret"), creds.secretAccessKey);
+    assertTrue(creds.hasStaticKeys());
+    assertFalse(creds.hasApiKey());
+
+  }
+
+  @Test
+  public void loadEmbeddingServiceConfig_bedrockWithoutCredentials_usesDefaultChain()
+      throws Exception {
+    // no Voyage keys and no credentials block: the entry still loads, the AWS default credential
+    // chain is consulted at request time
+    String catalog =
+        """
+        configs:
+          - modelName: titan-embed-text-v2
+            embeddingProvider: AWS_BEDROCK
+            config:
+              modelConfig:
+                modelId: amazon.titan-embed-text-v2:0
+                outputDimensions: 512
+              errorHandlingConfig:
+                maxRetries: 10
+                initialRetryWaitMs: 500
+                maxRetryWaitMs: 30000
+                jitter: 0.1
+        """;
+
+    Optional<EmbeddingServiceManagerConfig> result = loadCatalog(catalog);
+
+    assertTrue(result.isPresent());
+    EmbeddingServiceConfig bedrock = result.get().configs().get(0);
+    assertEquals(EmbeddingProvider.AWS_BEDROCK, bedrock.embeddingProvider);
+    assertEquals(
+        BedrockEmbeddingCredentials.defaultChain(), bedrock.embeddingConfig.credentialsBase);
+    BedrockModelConfig modelConfig = (BedrockModelConfig) bedrock.embeddingConfig.modelConfigBase;
+    assertEquals(Optional.empty(), modelConfig.configuredRegion());
+    assertEquals(512, modelConfig.getOutputDimensions());
+  }
+
+  @Test
+  public void loadEmbeddingServiceConfig_bedrockApiKeyAndWorkloadOverride_parses()
+      throws Exception {
+    String catalog =
+        """
+        configs:
+          - modelName: titan-embed-text-v2
+            embeddingProvider: AWS_BEDROCK
+            config:
+              modelConfig:
+                modelId: amazon.titan-embed-text-v2:0
+                region: eu-central-1
+              errorHandlingConfig:
+                maxRetries: 10
+                initialRetryWaitMs: 500
+                maxRetryWaitMs: 30000
+                jitter: 0.1
+              credentials:
+                apiKey: "bedrock-api-key-index"
+              query:
+                modelConfig:
+                  batchSize: 1
+                credentials:
+                  apiKey: "bedrock-api-key-query"
+        """;
+
+    Optional<EmbeddingServiceManagerConfig> result = loadCatalog(catalog);
+
+    assertTrue(result.isPresent());
+    EmbeddingServiceConfig.EmbeddingConfig config = result.get().configs().get(0).embeddingConfig;
+    BedrockEmbeddingCredentials base = (BedrockEmbeddingCredentials) config.credentialsBase;
+    assertEquals(Optional.of("bedrock-api-key-index"), base.apiKey);
+    assertTrue(base.hasApiKey());
+    EmbeddingServiceConfig.WorkloadParams query = config.queryParams.orElseThrow();
+    assertEquals(
+        Optional.of("bedrock-api-key-query"),
+        ((BedrockEmbeddingCredentials) query.credentialsOverride.orElseThrow()).apiKey);
+    assertEquals(
+        Optional.of(1), ((BedrockModelConfig) query.modelConfigOverride.orElseThrow()).batchSize);
+  }
+
+  @Test
+  public void loadEmbeddingServiceConfig_bedrockHalfKeyPair_failsClosed() throws Exception {
+    // a lone accessKeyId must not quietly fall back to the default chain
+    String catalog =
+        shippedExample("titan-embed-text-v2")
+            .replace("\"<your-aws-access-key-id>\"", "\"AKIDEXAMPLE\"")
+            .replace("\"<your-aws-secret-access-key>\"", "\"\"");
+
+    assertTrue(loadCatalog(catalog).isEmpty());
+  }
+
+  @Test
+  public void loadEmbeddingServiceConfig_bedrockUnsupportedDimensions_failsClosed()
+      throws Exception {
+    // Titan would answer every text with a 400
+    String catalog =
+        shippedExample("titan-embed-text-v2")
+            .replace("\"<your-aws-access-key-id>\"", "\"AKIDEXAMPLE\"")
+            .replace("\"<your-aws-secret-access-key>\"", "\"test-secret\"");
+    assertTrue(loadCatalog(catalog).isPresent());
+
+    assertTrue(
+        loadCatalog(catalog.replace("outputDimensions: 1024", "outputDimensions: 768")).isEmpty());
+  }
+
+  @Test
+  public void loadEmbeddingServiceConfig_bedrockNonPositiveBatchSize_failsClosed()
+      throws Exception {
+    String catalog =
+        shippedExample("titan-embed-text-v2")
+            .replace("\"<your-aws-access-key-id>\"", "\"AKIDEXAMPLE\"")
+            .replace("\"<your-aws-secret-access-key>\"", "\"test-secret\"");
+
+    assertTrue(loadCatalog(catalog.replace("batchSize: 8", "batchSize: 0")).isEmpty());
   }
 }

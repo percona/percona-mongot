@@ -3,6 +3,7 @@ load("//bazel/java:package.bzl", "java_library")
 java_library(
     name = "clients",
     srcs = [
+        "BedrockClient.java",
         "ClientInterface.java",
         "ConnectionFailures.java",
         "EmbeddingClientFactory.java",
@@ -30,5 +31,12 @@ java_library(
         "@maven//:org_jetbrains_annotations",
         "@maven//:org_mongodb_bson",
         "@maven//:org_slf4j_slf4j_api",
+        "@maven//:software_amazon_awssdk_auth",
+        "@maven//:software_amazon_awssdk_http_auth_aws",
+        "@maven//:software_amazon_awssdk_http_auth_spi",
+        "@maven//:software_amazon_awssdk_http_client_spi",
+        "@maven//:software_amazon_awssdk_identity_spi",
+        "@maven//:software_amazon_awssdk_regions",
+        "@maven//:software_amazon_awssdk_utils",
     ],
 )

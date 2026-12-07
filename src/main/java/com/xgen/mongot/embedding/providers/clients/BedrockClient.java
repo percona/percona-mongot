@@ -1,0 +1,787 @@
+package com.xgen.mongot.embedding.providers.clients;
+
+import com.google.common.annotations.VisibleForTesting;
+import com.google.errorprone.annotations.Var;
+import com.xgen.mongot.embedding.EmbeddingRequestContext;
+import com.xgen.mongot.embedding.MongotMetadata;
+import com.xgen.mongot.embedding.VectorOrError;
+import com.xgen.mongot.embedding.exceptions.EmbeddingProviderNonTransientException;
+import com.xgen.mongot.embedding.exceptions.EmbeddingProviderTransientException;
+import com.xgen.mongot.embedding.providers.configs.BedrockApiSchema;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingModelConfig;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig;
+import com.xgen.mongot.index.definition.quantization.VectorAutoEmbedQuantization;
+import com.xgen.mongot.metrics.MetricsFactory;
+import com.xgen.mongot.util.concurrent.OneShotSingleThreadExecutor;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.DistributionSummary;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Semaphore;
+import java.util.function.Supplier;
+import org.jetbrains.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
+import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
+import software.amazon.awssdk.http.SdkHttpMethod;
+import software.amazon.awssdk.http.SdkHttpRequest;
+import software.amazon.awssdk.http.auth.aws.signer.AwsV4FamilyHttpSigner;
+import software.amazon.awssdk.http.auth.aws.signer.AwsV4HttpSigner;
+import software.amazon.awssdk.http.auth.spi.signer.HttpSigner;
+import software.amazon.awssdk.http.auth.spi.signer.SignedRequest;
+import software.amazon.awssdk.regions.providers.DefaultAwsRegionProviderChain;
+import software.amazon.awssdk.utils.http.SdkHttpUtils;
+
+/**
+ * Embedding client for Amazon Bedrock ({@code InvokeModel}, Amazon Titan Text Embeddings V2). One
+ * instance per model + service tier.
+ *
+ * <p>Endpoint: {@code https://bedrock-runtime.{region}.amazonaws.com/model/{modelId}/invoke}.
+ * {@code providerEndpoint} replaces the base URL (VPC interface endpoint, FIPS endpoint, another
+ * partition); the {@code /model/{modelId}/invoke} path is always appended.
+ *
+ * <p>Auth is SigV4 (static keys from the catalog, or the AWS default credential chain) or a Bedrock
+ * API key sent as a Bearer token; see {@link EmbeddingServiceConfig.BedrockEmbeddingCredentials}.
+ * Nothing is resolved at construction: clients are built for every catalog entry at startup, and a
+ * host without AWS credentials must still start.
+ *
+ * <p>Titan takes one text per call, so a batch goes out as concurrent requests, one per input, at
+ * most {@link #MAX_IN_FLIGHT_REQUESTS} at a time across all batches. float vectors only.
+ */
+public class BedrockClient implements ClientInterface {
+  private static final Logger LOG = LoggerFactory.getLogger(BedrockClient.class);
+  private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(60);
+
+  /** Wall-clock interval after which the {@link HttpClient} is replaced to refresh connections. */
+  private static final Duration HTTP_CLIENT_REFRESH_INTERVAL = Duration.ofMinutes(10);
+
+  /** Minimum interval between connection-failure-triggered renewals during a sustained outage. */
+  private static final Duration CONNECTION_FAILURE_RENEWAL_COOLDOWN = Duration.ofSeconds(5);
+
+  /** SigV4 service name; {@code bedrock-runtime} is only the endpoint prefix. */
+  private static final String SIGNING_NAME = "bedrock";
+
+  /**
+   * Cap on concurrent requests. They all share one HTTP/2 connection, and Bedrock refuses new
+   * streams past ~128 ("too many concurrent streams"), which fails the whole batch.
+   */
+  @VisibleForTesting static final int MAX_IN_FLIGHT_REQUESTS = 64;
+
+  private static final String REDACTED = "<REDACTED>";
+  private static final AwsV4HttpSigner SIGNER = AwsV4HttpSigner.create();
+
+  private final String catalogModelName;
+  private final String userAgent;
+  private final Counter invalidRequestCounter;
+  private final DistributionSummary inputTokenDistribution;
+  private final Supplier<AwsCredentialsProvider> defaultCredentialsProvider;
+  private final Supplier<String> defaultRegion;
+  private final Clock signingClock;
+  private final Semaphore inFlight = new Semaphore(MAX_IN_FLIGHT_REQUESTS);
+
+  /**
+   * Fields {@link #updateConfig} can change, swapped atomically so a concurrent {@link #embed}
+   * never sees e.g. a new region with old credentials.
+   */
+  @VisibleForTesting
+  record RequestConfig(
+      String modelId,
+      Optional<String> endpoint,
+      Optional<String> region,
+      Optional<String> apiKey,
+      Optional<AwsCredentials> staticCredentials,
+      Optional<Boolean> normalize) {}
+
+  /** Where one batch goes and how it is authenticated, resolved once per {@link #embed}. */
+  private record Target(
+      URI uri,
+      Optional<String> apiKey,
+      Optional<AwsCredentials> credentials,
+      // from the default chain, which renews temporary credentials; catalog keys never change
+      boolean refreshableCredentials,
+      String region) {
+
+    /** Secrets that must not leak into logs or error messages. */
+    List<String> secrets() {
+      List<String> secrets = new ArrayList<>();
+      this.apiKey.ifPresent(secrets::add);
+      this.credentials.ifPresent(
+          credentials -> {
+            secrets.add(credentials.secretAccessKey());
+            if (credentials instanceof AwsSessionCredentials session) {
+              secrets.add(session.sessionToken());
+            }
+          });
+      return secrets;
+    }
+  }
+
+  private volatile RequestConfig requestConfig;
+
+  private volatile HttpClient httpClient;
+  private volatile long httpClientCreatedEpochMs;
+
+  /** Guarded by {@code synchronized(this)}. 0 means never. */
+  private long lastConnectionFailureRenewalEpochMs;
+
+  // the default chains can hit instance metadata, so they are looked up once, on first use
+  @Nullable private volatile String cachedDefaultRegion;
+  @Nullable private volatile AwsCredentialsProvider cachedDefaultCredentialsProvider;
+
+  BedrockClient(
+      EmbeddingModelConfig embeddingModelConfig,
+      EmbeddingServiceConfig.ServiceTier tier,
+      EmbeddingModelConfig.ConsolidatedWorkloadParams workloadParams,
+      MetricsFactory metricsFactory,
+      Optional<MongotMetadata> metadata) {
+    this(
+        embeddingModelConfig,
+        tier,
+        workloadParams,
+        metricsFactory,
+        metadata,
+        DefaultCredentialsProvider::create,
+        () -> new DefaultAwsRegionProviderChain().getRegion().id(),
+        Clock.systemUTC());
+  }
+
+  @VisibleForTesting
+  BedrockClient(
+      EmbeddingModelConfig embeddingModelConfig,
+      EmbeddingServiceConfig.ServiceTier tier,
+      EmbeddingModelConfig.ConsolidatedWorkloadParams workloadParams,
+      MetricsFactory metricsFactory,
+      Optional<MongotMetadata> metadata,
+      Supplier<AwsCredentialsProvider> defaultCredentialsProvider,
+      Supplier<String> defaultRegion,
+      Clock signingClock) {
+    this.catalogModelName = embeddingModelConfig.name();
+    this.userAgent =
+        metadata
+            .map(m -> String.format("mongot/%s (%s)", m.mongotVersion(), m.mongotHostName()))
+            .orElse("mongot/UNKNOWN (UNKNOWN)");
+    this.invalidRequestCounter = metricsFactory.counter("invalidRequestCounter");
+    this.inputTokenDistribution = metricsFactory.summary("inputTokenDistribution");
+    this.defaultCredentialsProvider = defaultCredentialsProvider;
+    this.defaultRegion = defaultRegion;
+    this.signingClock = signingClock;
+    this.httpClient = newHttpClient();
+    this.httpClientCreatedEpochMs = System.currentTimeMillis();
+    this.requestConfig = buildRequestConfig(this.catalogModelName, workloadParams);
+    LOG.debug(
+        "Initialized Bedrock client: model={}, modelId={}, region={}, tier={}, auth={}",
+        this.catalogModelName,
+        this.requestConfig.modelId(),
+        this.requestConfig.region().orElse("<default chain>"),
+        tier,
+        authMode(this.requestConfig));
+  }
+
+  @Override
+  public List<VectorOrError> embed(List<String> inputs, EmbeddingRequestContext context)
+      throws EmbeddingProviderTransientException, EmbeddingProviderNonTransientException {
+    if (context.autoEmbedQuantization() != VectorAutoEmbedQuantization.FLOAT) {
+      throw new EmbeddingProviderNonTransientException(
+          "AWS_BEDROCK provider supports only float embeddings; quantization '"
+              + context.autoEmbedQuantization().getName()
+              + "' is not supported.");
+    }
+    if (!BedrockApiSchema.TITAN_DIMENSIONS.contains(context.outputDimension())) {
+      // Bedrock answers this with a 400 per text, which would leave the index built but empty
+      throw new EmbeddingProviderNonTransientException(
+          String.format(
+              "Model %s (Amazon Titan Text Embeddings V2) produces 256, 512 or 1024 dimensions,"
+                  + " but the index asks for %d: recreate the index with a supported"
+                  + " numDimensions",
+              this.catalogModelName, context.outputDimension()));
+    }
+    // Titan rejects empty strings: skip them and back-fill EMPTY_INPUT_ERROR
+    if (inputs.stream().allMatch(String::isEmpty)) {
+      return inputs.stream().map(ignored -> VectorOrError.EMPTY_INPUT_ERROR).toList();
+    }
+
+    RequestConfig config = this.requestConfig;
+    Target target = resolveTarget(config);
+    List<String> secrets = target.secrets();
+    LOG.debug(
+        "Sending Bedrock embedding requests: model={}, endpoint={}, inputCount={},"
+            + " database={}, collection={}",
+        this.catalogModelName,
+        target.uri(),
+        inputs.size(),
+        context.database(),
+        context.collectionName());
+
+    // build (and sign) everything first, so a bad request fails before anything is on the wire
+    List<Optional<HttpRequest>> requests =
+        inputs.stream()
+            .map(
+                input ->
+                    input.isEmpty()
+                        ? Optional.<HttpRequest>empty()
+                        : Optional.of(
+                            buildRequest(input, context.outputDimension(), config, target)))
+            .toList();
+
+    renewHttpClientIfStale();
+    HttpClient clientForRequest = this.httpClient;
+    // empty inputs get no request
+    List<Optional<CompletableFuture<HttpResponse<String>>>> pending =
+        new ArrayList<>(requests.size());
+    for (Optional<HttpRequest> request : requests) {
+      if (request.isEmpty()) {
+        pending.add(Optional.empty());
+        continue;
+      }
+      try {
+        this.inFlight.acquire();
+      } catch (InterruptedException e) {
+        cancelAll(pending);
+        Thread.currentThread().interrupt();
+        throw new EmbeddingProviderTransientException(
+            e, EmbeddingProviderTransientException.Reason.THREAD_INTERRUPTED);
+      }
+      pending.add(Optional.of(send(clientForRequest, request.get())));
+    }
+
+    // Wait for every request before failing: a batch is retried as a whole, and bailing out on the
+    // first error would leave the rest running against the provider's quota.
+    List<VectorOrError> results = new ArrayList<>(inputs.size());
+    @Var long inputTokens = 0;
+    @Var Optional<EmbeddingProviderNonTransientException> nonTransient = Optional.empty();
+    @Var Optional<EmbeddingProviderTransientException> transientFailure = Optional.empty();
+    for (Optional<CompletableFuture<HttpResponse<String>>> future : pending) {
+      if (future.isEmpty()) {
+        results.add(VectorOrError.EMPTY_INPUT_ERROR);
+        continue;
+      }
+      try {
+        Embedded embedded =
+            toResult(await(future.get(), pending, clientForRequest), context, target, secrets);
+        results.add(embedded.result());
+        inputTokens += embedded.inputTokens();
+      } catch (EmbeddingProviderNonTransientException e) {
+        nonTransient = nonTransient.or(() -> Optional.of(e));
+      } catch (EmbeddingProviderTransientException e) {
+        transientFailure = transientFailure.or(() -> Optional.of(e));
+      }
+    }
+    // a non-transient failure (bad credentials, unknown model) won't get better on retry
+    if (nonTransient.isPresent()) {
+      throw nonTransient.get();
+    }
+    if (transientFailure.isPresent()) {
+      throw transientFailure.get();
+    }
+    if (inputTokens > 0) {
+      this.inputTokenDistribution.record(inputTokens);
+    }
+    return results;
+  }
+
+  @Override
+  public void updateConfig(EmbeddingModelConfig.ConsolidatedWorkloadParams workloadParams) {
+    this.requestConfig = buildRequestConfig(this.catalogModelName, workloadParams);
+  }
+
+  @VisibleForTesting
+  RequestConfig requestConfigForTesting() {
+    return this.requestConfig;
+  }
+
+  private static RequestConfig buildRequestConfig(
+      String catalogModelName, EmbeddingModelConfig.ConsolidatedWorkloadParams workloadParams) {
+    Optional<EmbeddingServiceConfig.BedrockModelConfig> modelConfig =
+        workloadParams.modelConfig() instanceof EmbeddingServiceConfig.BedrockModelConfig bedrock
+            ? Optional.of(bedrock)
+            : Optional.empty();
+    Optional<EmbeddingServiceConfig.BedrockEmbeddingCredentials> credentials =
+        workloadParams.credentials()
+                instanceof EmbeddingServiceConfig.BedrockEmbeddingCredentials bedrock
+            ? Optional.of(bedrock)
+            : Optional.empty();
+    return new RequestConfig(
+        modelConfig
+            .map(config -> config.modelIdOrDefault(catalogModelName))
+            .orElse(catalogModelName),
+        workloadParams.providerEndpoint().map(String::trim).filter(url -> !url.isEmpty()),
+        modelConfig.flatMap(EmbeddingServiceConfig.BedrockModelConfig::configuredRegion),
+        credentials
+            .filter(EmbeddingServiceConfig.BedrockEmbeddingCredentials::hasApiKey)
+            .flatMap(creds -> creds.apiKey),
+        credentials
+            .filter(EmbeddingServiceConfig.BedrockEmbeddingCredentials::hasStaticKeys)
+            .map(BedrockClient::staticCredentials),
+        modelConfig.flatMap(config -> config.normalize));
+  }
+
+  private static AwsCredentials staticCredentials(
+      EmbeddingServiceConfig.BedrockEmbeddingCredentials credentials) {
+    String accessKeyId = credentials.accessKeyId.orElseThrow();
+    String secretAccessKey = credentials.secretAccessKey.orElseThrow();
+    return credentials
+        .configuredSessionToken()
+        .<AwsCredentials>map(
+            token -> AwsSessionCredentials.create(accessKeyId, secretAccessKey, token))
+        .orElseGet(() -> AwsBasicCredentials.create(accessKeyId, secretAccessKey));
+  }
+
+  private static String authMode(RequestConfig config) {
+    if (config.apiKey().isPresent()) {
+      return "apiKey";
+    }
+    return config.staticCredentials().isPresent() ? "staticKeys" : "defaultChain";
+  }
+
+  private Target resolveTarget(RequestConfig config) {
+    boolean sigV4 = config.apiKey().isEmpty();
+    // an API key against an explicit endpoint needs no region at all
+    String region =
+        config.region().isPresent() || sigV4 || config.endpoint().isEmpty()
+            ? config.region().orElseGet(this::resolveDefaultRegion)
+            : "";
+    URI uri;
+    try {
+      uri = invokeUri(config.endpoint(), region, config.modelId());
+    } catch (IllegalArgumentException e) {
+      throw new EmbeddingProviderNonTransientException(
+          String.format(
+              "Invalid Bedrock endpoint for model %s: providerEndpoint must be a full URL such as"
+                  + " https://bedrock-runtime.us-east-1.amazonaws.com; also check region and"
+                  + " modelId",
+              this.catalogModelName));
+    }
+    Optional<AwsCredentials> credentials =
+        sigV4
+            ? Optional.of(config.staticCredentials().orElseGet(this::resolveDefaultCredentials))
+            : Optional.empty();
+    boolean refreshableCredentials = sigV4 && config.staticCredentials().isEmpty();
+    return new Target(uri, config.apiKey(), credentials, refreshableCredentials, region);
+  }
+
+  @VisibleForTesting
+  static URI invokeUri(Optional<String> endpoint, String region, String modelId) {
+    String base =
+        endpoint
+            .map(url -> url.replaceAll("/+$", ""))
+            .orElseGet(() -> "https://bedrock-runtime." + region + ".amazonaws.com");
+    // model ids carry ':' and ARNs carry '/', both of which must be escaped in the path
+    URI uri = URI.create(base + "/model/" + SdkHttpUtils.urlEncode(modelId) + "/invoke");
+    // "host:port" without a scheme parses fine, as scheme "host", and only fails inside the JDK
+    // client
+    String scheme = uri.getScheme();
+    if (uri.getHost() == null
+        || !("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))) {
+      throw new IllegalArgumentException("not an absolute http(s) URL");
+    }
+    return uri;
+  }
+
+  private String resolveDefaultRegion() {
+    String cached = this.cachedDefaultRegion;
+    if (cached != null) {
+      return cached;
+    }
+    try {
+      String region = this.defaultRegion.get();
+      this.cachedDefaultRegion = region;
+      return region;
+    } catch (RuntimeException e) {
+      // the SDK throws SdkClientException when no provider in the chain has a region
+      throw new EmbeddingProviderNonTransientException(
+          String.format(
+              "No AWS region configured for Bedrock model %s: set modelConfig.region in the"
+                  + " embedding model catalog, or AWS_REGION in mongot's environment. Cause: %s",
+              this.catalogModelName, e.getMessage()));
+    }
+  }
+
+  private AwsCredentials resolveDefaultCredentials() {
+    try {
+      @Var AwsCredentialsProvider provider = this.cachedDefaultCredentialsProvider;
+      if (provider == null) {
+        provider = this.defaultCredentialsProvider.get();
+        this.cachedDefaultCredentialsProvider = provider;
+      }
+      // the provider caches and refreshes temporary credentials itself
+      return provider.resolveCredentials();
+    } catch (RuntimeException e) {
+      // the SDK throws SdkClientException listing why each provider in the chain came up empty
+      throw new EmbeddingProviderNonTransientException(
+          String.format(
+              "No AWS credentials found for Bedrock model %s: set credentials.accessKeyId and"
+                  + " credentials.secretAccessKey (or credentials.apiKey) in the embedding model"
+                  + " catalog, or give mongot an IAM role / AWS_ACCESS_KEY_ID and"
+                  + " AWS_SECRET_ACCESS_KEY in its environment. Cause: %s",
+              this.catalogModelName, e.getMessage()));
+    }
+  }
+
+  private HttpRequest buildRequest(
+      String input, int dimensions, RequestConfig config, Target target) {
+    byte[] body =
+        new BedrockApiSchema.TitanEmbedRequest(input, Optional.of(dimensions), config.normalize())
+            .toBson()
+            .toJson()
+            .getBytes(StandardCharsets.UTF_8);
+    HttpRequest.Builder builder =
+        HttpRequest.newBuilder()
+            .uri(target.uri())
+            .timeout(DEFAULT_TIMEOUT)
+            .header("User-Agent", this.userAgent);
+    try {
+      if (target.credentials().isPresent()) {
+        sign(builder, body, target.uri(), target.credentials().get(), target.region());
+      } else {
+        builder
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .header("Authorization", "Bearer " + target.apiKey().orElseThrow());
+      }
+    } catch (IllegalArgumentException e) {
+      // the JDK's message can echo the offending header value (a key or token): don't attach it
+      throw new EmbeddingProviderNonTransientException(
+          "Invalid Bedrock request: check the configured credentials for stray whitespace or"
+              + " control characters");
+    }
+    return builder.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
+  }
+
+  /** SigV4-sign the request and copy the signed headers onto {@code builder}. */
+  private void sign(
+      HttpRequest.Builder builder,
+      byte[] body,
+      URI uri,
+      AwsCredentials credentials,
+      String region) {
+    SdkHttpRequest unsigned =
+        SdkHttpRequest.builder()
+            .uri(uri)
+            .method(SdkHttpMethod.POST)
+            .putHeader("Content-Type", "application/json")
+            .putHeader("Accept", "application/json")
+            .build();
+    SignedRequest signed =
+        SIGNER.sign(
+            request ->
+                request
+                    .identity(credentials)
+                    .request(unsigned)
+                    .payload(() -> new ByteArrayInputStream(body))
+                    .putProperty(AwsV4FamilyHttpSigner.SERVICE_SIGNING_NAME, SIGNING_NAME)
+                    .putProperty(AwsV4HttpSigner.REGION_NAME, region)
+                    .putProperty(HttpSigner.SIGNING_CLOCK, this.signingClock));
+    signed
+        .request()
+        .headers()
+        .forEach(
+            (name, values) -> {
+              // the JDK client derives Host from the URI and refuses to have it set
+              if (!name.equalsIgnoreCase("Host")) {
+                values.forEach(value -> builder.header(name, value));
+              }
+            });
+  }
+
+  /** Send one request; the caller holds an {@link #inFlight} permit, given back on completion. */
+  private CompletableFuture<HttpResponse<String>> send(HttpClient client, HttpRequest request) {
+    CompletableFuture<HttpResponse<String>> future;
+    try {
+      future = client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+    } catch (RuntimeException e) {
+      this.inFlight.release();
+      throw e;
+    }
+    // hand back the original future: cancelling it is what aborts the request
+    CompletableFuture<HttpResponse<String>> unused =
+        future.whenComplete((response, failure) -> this.inFlight.release());
+    return future;
+  }
+
+  private static void cancelAll(List<Optional<CompletableFuture<HttpResponse<String>>>> batch) {
+    batch.forEach(other -> other.ifPresent(request -> request.cancel(true)));
+  }
+
+  /**
+   * Wait for one response. Transport failures surface as transient exceptions; an interrupt cancels
+   * the rest of the batch.
+   */
+  private HttpResponse<String> await(
+      CompletableFuture<HttpResponse<String>> future,
+      List<Optional<CompletableFuture<HttpResponse<String>>>> batch,
+      HttpClient clientForRequest) {
+    try {
+      return future.get();
+    } catch (InterruptedException e) {
+      cancelAll(batch);
+      Thread.currentThread().interrupt();
+      throw new EmbeddingProviderTransientException(
+          e, EmbeddingProviderTransientException.Reason.THREAD_INTERRUPTED);
+    } catch (CancellationException e) {
+      // cancelled above, when an earlier request of this batch was interrupted
+      throw new EmbeddingProviderTransientException(
+          e, EmbeddingProviderTransientException.Reason.THREAD_INTERRUPTED);
+    } catch (ExecutionException e) {
+      Throwable cause = e.getCause() == null ? e : e.getCause();
+      if (cause instanceof HttpTimeoutException) {
+        if (cause instanceof HttpConnectTimeoutException) {
+          renewHttpClientAfterConnectionFailure(cause, clientForRequest);
+        }
+        LOG.error("Timed out sending Bedrock embedding request", cause);
+        throw new EmbeddingProviderTransientException(
+            cause, EmbeddingProviderTransientException.Reason.HTTP_TIMEOUT);
+      }
+      if (cause instanceof IOException
+          && ConnectionFailures.indicatesConnectionLayerFailure(cause)) {
+        renewHttpClientAfterConnectionFailure(cause, clientForRequest);
+      }
+      LOG.error("Got an error sending Bedrock embedding request", cause);
+      throw new EmbeddingProviderTransientException(
+          cause, EmbeddingProviderTransientException.Reason.HTTP_IO_EXCEPTION);
+    }
+  }
+
+  /** One input's outcome plus the tokens Bedrock counted for it. */
+  private record Embedded(VectorOrError result, int inputTokens) {}
+
+  private Embedded toResult(
+      HttpResponse<String> response,
+      EmbeddingRequestContext context,
+      Target target,
+      List<String> secrets)
+      throws EmbeddingProviderTransientException, EmbeddingProviderNonTransientException {
+    int statusCode = response.statusCode();
+    if (statusCode < 200 || statusCode >= 300) {
+      return new Embedded(errorResult(response, target, secrets), 0);
+    }
+
+    BedrockApiSchema.TitanEmbedResponse embedResponse;
+    try {
+      embedResponse = BedrockApiSchema.decodeTitanResponse(response.body());
+    } catch (BedrockApiSchema.MalformedResponseException e) {
+      throw new EmbeddingProviderTransientException(
+          e, EmbeddingProviderTransientException.Reason.RESPONSE_PARSE_ERROR);
+    }
+    int expectedDimensions = context.outputDimension();
+    int actualDimensions = embedResponse.embedding().numDimensions();
+    if (actualDimensions != expectedDimensions) {
+      throw new EmbeddingProviderNonTransientException(
+          String.format(
+              "Model %s returned %d-dimensional vectors but the index expects %d; set the catalog"
+                  + " outputDimensions to a dimension the model supports",
+              this.catalogModelName, actualDimensions, expectedDimensions));
+    }
+    return new Embedded(
+        new VectorOrError(embedResponse.embedding()),
+        embedResponse.inputTextTokenCount().orElse(0));
+  }
+
+  /**
+   * Map a non-2xx response: a per-input error for a text Bedrock rejected as invalid, an exception
+   * for everything else.
+   */
+  private VectorOrError errorResult(
+      HttpResponse<String> response, Target target, List<String> secrets) {
+    int statusCode = response.statusCode();
+    // e.g. "ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/"
+    String errorType = response.headers().firstValue("x-amzn-errortype").orElse("");
+    String detail =
+        String.format(
+            "HTTP %d%s. Response body: %s",
+            statusCode,
+            errorType.isEmpty() ? "" : " " + errorType.split(":", 2)[0],
+            redact(response.body(), secrets));
+
+    // quota errors come back as 400 too, and those are worth retrying
+    if (statusCode == 429
+        || errorType.startsWith("ThrottlingException")
+        || errorType.startsWith("ServiceQuotaExceededException")) {
+      throw new EmbeddingProviderTransientException(
+          "Rate limit exceeded (" + detail + ")",
+          EmbeddingProviderTransientException.Reason.RATE_LIMIT_EXCEEDED);
+    }
+    if (statusCode == 400 && rejectsModelId(response.body())) {
+      // An unknown model id is a 400 as well, not a 404. Every text would get the same answer, and
+      // as per-input errors they'd leave the index built but empty.
+      this.invalidRequestCounter.increment();
+      throw new EmbeddingProviderNonTransientException(
+          "Bedrock does not know the model (" + detail + "): check modelId and region");
+    }
+    if (statusCode == 400) {
+      // ValidationException: empty or over-long text. Only this input is affected, the rest of the
+      // batch is fine.
+      String errorMessage = "Got invalid request, fail fast and give up retries (" + detail + ")";
+      LOG.warn(errorMessage);
+      this.invalidRequestCounter.increment();
+      return new VectorOrError(errorMessage);
+    }
+    if (statusCode == 408) {
+      throw new EmbeddingProviderTransientException(
+          "Model timeout (" + detail + ")",
+          EmbeddingProviderTransientException.Reason.HTTP_TIMEOUT);
+    }
+    if (errorType.startsWith("ExpiredToken") && target.refreshableCredentials()) {
+      // temporary credentials ran out mid-flight; the next attempt resolves fresh ones
+      throw new EmbeddingProviderTransientException(
+          "AWS credentials expired (" + detail + ")",
+          EmbeddingProviderTransientException.Reason.HTTP_NON_OK_STATUS);
+    }
+    if (errorType.startsWith("ExpiredToken")) {
+      // a sessionToken from the catalog stays expired however often it is retried
+      this.invalidRequestCounter.increment();
+      throw new EmbeddingProviderNonTransientException(
+          "AWS credentials expired ("
+              + detail
+              + "): replace the temporary accessKeyId, secretAccessKey and sessionToken in the"
+              + " embedding model catalog");
+    }
+    if (statusCode == 401 || statusCode == 403) {
+      this.invalidRequestCounter.increment();
+      throw new EmbeddingProviderNonTransientException(
+          "Bedrock rejected the credentials ("
+              + detail
+              + "): check that the IAM principal allows bedrock:InvokeModel on this model and that"
+              + " access to the model is enabled in this region; a signature mismatch usually"
+              + " means a wrong secretAccessKey or a skewed system clock");
+    }
+    if (statusCode == 424) {
+      // ModelErrorException: the model failed on this request, AWS says to retry
+      throw new EmbeddingProviderTransientException(
+          "Model error (" + detail + ")",
+          EmbeddingProviderTransientException.Reason.HTTP_NON_OK_STATUS);
+    }
+    if (statusCode >= 400 && statusCode < 500) {
+      // e.g. 404 from an endpoint that isn't Bedrock Runtime. Retrying the identical request gets
+      // the identical answer.
+      this.invalidRequestCounter.increment();
+      throw new EmbeddingProviderNonTransientException(
+          "Got client error (" + detail + "): check modelId, region and providerEndpoint");
+    }
+    // 5xx: InternalServerException, ServiceUnavailableException, ModelNotReadyException
+    throw new EmbeddingProviderTransientException(
+        "Got non OK status (" + detail + ")",
+        EmbeddingProviderTransientException.Reason.HTTP_NON_OK_STATUS);
+  }
+
+  /** "The provided model identifier is invalid." */
+  private static boolean rejectsModelId(@Nullable String body) {
+    return body != null && body.toLowerCase(Locale.ROOT).contains("model identifier");
+  }
+
+  /**
+   * Strip credentials from provider text. A signature-mismatch response quotes the canonical
+   * request, session token included.
+   */
+  @VisibleForTesting
+  static String redact(String message, List<String> secrets) {
+    @Var String redacted = message;
+    for (String secret : secrets) {
+      if (!secret.isEmpty()) {
+        redacted = redacted.replace(secret, REDACTED);
+      }
+    }
+    return redacted;
+  }
+
+  private static HttpClient newHttpClient() {
+    return HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build();
+  }
+
+  private void renewHttpClientIfStale() {
+    long refreshMs = HTTP_CLIENT_REFRESH_INTERVAL.toMillis();
+    if (System.currentTimeMillis() - this.httpClientCreatedEpochMs < refreshMs) {
+      return;
+    }
+    synchronized (this) {
+      if (System.currentTimeMillis() - this.httpClientCreatedEpochMs < refreshMs) {
+        return;
+      }
+      replaceHttpClientLocked();
+    }
+  }
+
+  private void renewHttpClientAfterConnectionFailure(Throwable cause, HttpClient culpritClient) {
+    synchronized (this) {
+      if (this.httpClient != culpritClient
+          || System.currentTimeMillis() - this.lastConnectionFailureRenewalEpochMs
+              < CONNECTION_FAILURE_RENEWAL_COOLDOWN.toMillis()) {
+        return;
+      }
+      replaceHttpClientLocked();
+      this.lastConnectionFailureRenewalEpochMs = this.httpClientCreatedEpochMs;
+      LOG.warn(
+          "Renewed Bedrock HttpClient for model {} after connection/TLS failure: {}",
+          this.catalogModelName,
+          cause.toString());
+    }
+  }
+
+  private void replaceHttpClientLocked() {
+    HttpClient previous = this.httpClient;
+    this.httpClient = newHttpClient();
+    this.httpClientCreatedEpochMs = System.currentTimeMillis();
+    new OneShotSingleThreadExecutor("bedrock-http-client-shutdown-" + this.catalogModelName)
+        .execute(() -> shutdownReplacedHttpClient(previous));
+  }
+
+  private static void shutdownReplacedHttpClient(HttpClient previous) {
+    try {
+      previous.shutdown();
+      // in-flight requests finish or hit their own timeout within DEFAULT_TIMEOUT
+      if (!previous.awaitTermination(DEFAULT_TIMEOUT)) {
+        previous.shutdownNow();
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      previous.shutdownNow();
+    }
+  }
+
+  @VisibleForTesting
+  HttpClient httpClientForTesting() {
+    return this.httpClient;
+  }
+
+  @VisibleForTesting
+  void renewHttpClientAfterConnectionFailureForTesting(Throwable cause, HttpClient culpritClient) {
+    renewHttpClientAfterConnectionFailure(cause, culpritClient);
+  }
+
+  @VisibleForTesting
+  void expireHttpClientForTesting() {
+    this.httpClientCreatedEpochMs = 0;
+  }
+
+  @VisibleForTesting
+  void renewHttpClientIfStaleForTesting() {
+    renewHttpClientIfStale();
+  }
+
+  @VisibleForTesting
+  static void injectHttpClient(BedrockClient target, HttpClient mockHttpClient) {
+    HttpClient previous = target.httpClient;
+    target.httpClient = mockHttpClient;
+    target.httpClientCreatedEpochMs = System.currentTimeMillis();
+    shutdownReplacedHttpClient(previous);
+  }
+}

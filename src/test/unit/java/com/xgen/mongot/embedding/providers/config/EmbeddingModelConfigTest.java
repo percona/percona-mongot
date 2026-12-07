@@ -5,6 +5,8 @@ import static org.junit.Assert.assertThrows;
 
 import com.xgen.mongot.embedding.providers.configs.EmbeddingModelConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.BedrockEmbeddingCredentials;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.BedrockModelConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EmbeddingCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.HuggingFaceEmbeddingCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.HuggingFaceModelConfig;
@@ -636,6 +638,141 @@ public class EmbeddingModelConfigTest {
 
     assertThrows(
         IllegalArgumentException.class, () -> huggingFaceModel(Optional.of(voyageCredsOverride)));
+  }
+
+  private static final BedrockModelConfig BASE_BEDROCK_MODEL_CONFIG =
+      new BedrockModelConfig(
+          Optional.of("amazon.titan-embed-text-v2:0"),
+          Optional.of("us-east-1"),
+          Optional.of(1024),
+          Optional.of(8),
+          Optional.of(65_536),
+          Optional.of(VectorAutoEmbedQuantization.FLOAT),
+          Optional.empty());
+
+  private static final BedrockEmbeddingCredentials BASE_BEDROCK_CREDENTIALS =
+      new BedrockEmbeddingCredentials(
+          Optional.of("AKIDBASE"), Optional.of("base-secret"), Optional.empty(), Optional.empty());
+
+  private static EmbeddingModelConfig bedrockModel(Optional<WorkloadParams> queryParams) {
+    return EmbeddingModelConfig.create(
+        "titan-embed-text-v2",
+        EmbeddingServiceConfig.EmbeddingProvider.AWS_BEDROCK,
+        new EmbeddingServiceConfig.EmbeddingConfig(
+            Optional.empty(),
+            BASE_BEDROCK_MODEL_CONFIG,
+            BASE_ERROR_CONFIG,
+            BASE_BEDROCK_CREDENTIALS,
+            queryParams,
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            true,
+            Optional.empty(),
+            false,
+            Optional.empty()));
+  }
+
+  @Test
+  public void testConsolidateBedrockModelConfig_noOverride_keepsBaseOnEveryTier() {
+    EmbeddingModelConfig result = bedrockModel(Optional.empty());
+
+    assertEquals(EmbeddingServiceConfig.EmbeddingProvider.AWS_BEDROCK, result.provider());
+    assertEquals(BASE_BEDROCK_MODEL_CONFIG, result.query().modelConfig());
+    assertEquals(BASE_BEDROCK_MODEL_CONFIG, result.collectionScan().modelConfig());
+    assertEquals(BASE_BEDROCK_MODEL_CONFIG, result.changeStream().modelConfig());
+    assertEquals(BASE_BEDROCK_CREDENTIALS, result.query().credentials());
+  }
+
+  @Test
+  public void testConsolidateBedrockModelConfig_onlyOverrideFieldsChange() {
+    BedrockModelConfig override =
+        new BedrockModelConfig(
+            Optional.empty(),
+            Optional.of("eu-central-1"),
+            Optional.empty(),
+            Optional.of(1),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.of(false));
+
+    EmbeddingModelConfig result =
+        bedrockModel(
+            Optional.of(
+                new WorkloadParams(
+                    Optional.of(override), Optional.empty(), Optional.empty(), Optional.empty())));
+
+    BedrockModelConfig query = (BedrockModelConfig) result.query().modelConfig();
+    assertEquals(Optional.of("amazon.titan-embed-text-v2:0"), query.modelId);
+    assertEquals(Optional.of("eu-central-1"), query.region);
+    assertEquals(Optional.of(1024), query.outputDimensions);
+    assertEquals(Optional.of(1), query.batchSize);
+    assertEquals(Optional.of(65_536), query.batchTokenLimit);
+    assertEquals(Optional.of(VectorAutoEmbedQuantization.FLOAT), query.quantization);
+    assertEquals(Optional.of(false), query.normalize);
+    // tiers without an override keep the base config untouched
+    assertEquals(BASE_BEDROCK_MODEL_CONFIG, result.collectionScan().modelConfig());
+    assertEquals(BASE_BEDROCK_MODEL_CONFIG, result.changeStream().modelConfig());
+  }
+
+  @Test
+  public void testConsolidateBedrockModelConfig_fullOverrideReplacesEveryField() {
+    BedrockModelConfig override =
+        new BedrockModelConfig(
+            Optional.of("us.amazon.titan-embed-text-v2:0"),
+            Optional.of("us-west-2"),
+            Optional.of(256),
+            Optional.of(2),
+            Optional.of(1000),
+            Optional.of(VectorAutoEmbedQuantization.FLOAT),
+            Optional.of(true));
+
+    EmbeddingModelConfig result =
+        bedrockModel(
+            Optional.of(
+                new WorkloadParams(
+                    Optional.of(override), Optional.empty(), Optional.empty(), Optional.empty())));
+
+    assertEquals(override, result.query().modelConfig());
+  }
+
+  @Test
+  public void testConsolidateWorkloadParams_bedrockCredentialOverride() {
+    BedrockEmbeddingCredentials overrideCreds =
+        new BedrockEmbeddingCredentials(
+            Optional.empty(), Optional.empty(), Optional.empty(), Optional.of("query-api-key"));
+
+    EmbeddingModelConfig result =
+        bedrockModel(
+            Optional.of(
+                new WorkloadParams(
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.of(overrideCreds),
+                    Optional.empty())));
+
+    assertEquals(overrideCreds, result.query().credentials());
+    assertEquals(BASE_BEDROCK_CREDENTIALS, result.collectionScan().credentials());
+    assertEquals(BASE_BEDROCK_CREDENTIALS, result.changeStream().credentials());
+  }
+
+  @Test
+  public void testConsolidateWorkloadParams_bedrockModelProviderMismatch_throws() {
+    WorkloadParams voyageOverride =
+        new WorkloadParams(
+            Optional.of(BASE_MODEL_CONFIG), Optional.empty(), Optional.empty(), Optional.empty());
+
+    assertThrows(IllegalArgumentException.class, () -> bedrockModel(Optional.of(voyageOverride)));
+  }
+
+  @Test
+  public void testConsolidateWorkloadParams_bedrockCredentialProviderMismatch_throws() {
+    WorkloadParams voyageCredsOverride =
+        new WorkloadParams(
+            Optional.empty(), Optional.empty(), Optional.of(BASE_CREDENTIALS), Optional.empty());
+
+    assertThrows(
+        IllegalArgumentException.class, () -> bedrockModel(Optional.of(voyageCredsOverride)));
   }
 
   private static void assertQuantizationParseFails(String wire) {

@@ -112,6 +112,7 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
   }
 
   public enum EmbeddingProvider {
+    // Amazon Bedrock InvokeModel (Titan Text Embeddings V2); SigV4 or a Bedrock API key
     AWS_BEDROCK,
     COHERE,
     VOYAGE,
@@ -1203,6 +1204,166 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
     }
   }
 
+  /**
+   * Model config for {@link EmbeddingProvider#AWS_BEDROCK} (Amazon Titan Text Embeddings V2 via
+   * {@code InvokeModel}).
+   *
+   * <p>{@code modelId} is the Bedrock model id, inference profile id or ARN (e.g. {@code
+   * amazon.titan-embed-text-v2:0}); it defaults to the catalog model name. {@code region} picks the
+   * {@code bedrock-runtime} endpoint and the SigV4 signing scope; when unset it comes from the AWS
+   * default region chain ({@code AWS_REGION}, {@code ~/.aws/config}, instance metadata).
+   */
+  public static class BedrockModelConfig implements ModelConfig {
+    public final Optional<String> modelId;
+    public final Optional<String> region;
+    public final Optional<Integer> outputDimensions;
+    public final Optional<Integer> batchSize;
+    public final Optional<Integer> batchTokenLimit;
+    public final Optional<VectorAutoEmbedQuantization> quantization;
+    // sent as `normalize` only when set; Titan normalizes by default
+    public final Optional<Boolean> normalize;
+
+    public BedrockModelConfig(
+        Optional<String> modelId,
+        Optional<String> region,
+        Optional<Integer> outputDimensions,
+        Optional<Integer> batchSize,
+        Optional<Integer> batchTokenLimit,
+        Optional<VectorAutoEmbedQuantization> quantization,
+        Optional<Boolean> normalize) {
+      this.modelId = modelId;
+      this.region = region;
+      this.outputDimensions = outputDimensions;
+      this.batchSize = batchSize;
+      this.batchTokenLimit = batchTokenLimit;
+      this.quantization = quantization;
+      this.normalize = normalize;
+    }
+
+    @Override
+    public EmbeddingProvider getModelProvider() {
+      return EmbeddingProvider.AWS_BEDROCK;
+    }
+
+    /** Bedrock model id to invoke, falling back to the (lowercased) catalog model name. */
+    public String modelIdOrDefault(String catalogModelName) {
+      return this.modelId.filter(id -> !id.isBlank()).orElse(catalogModelName);
+    }
+
+    /** Configured region, if a non-blank one is set. */
+    public Optional<String> configuredRegion() {
+      return this.region.map(String::trim).filter(region -> !region.isEmpty());
+    }
+
+    @Override
+    public int getBatchSize() {
+      // Titan takes one text per InvokeModel call, so a batch is sent as this many concurrent
+      // requests
+      return this.batchSize.orElse(8);
+    }
+
+    @Override
+    public int getBatchTokenLimit() {
+      // 8 inputs at Titan v2's 8192-token per-input limit
+      return this.batchTokenLimit.orElse(65_536);
+    }
+
+    @Override
+    public int getOutputDimensions() {
+      return this.outputDimensions.orElse(1024);
+    }
+
+    @Override
+    public Optional<Integer> getConfiguredOutputDimensions() {
+      return this.outputDimensions;
+    }
+
+    @Override
+    public Optional<VectorAutoEmbedQuantization> getConfiguredQuantization() {
+      // float is the only quantization the client supports, so it is the default
+      return this.quantization.or(() -> Optional.of(VectorAutoEmbedQuantization.FLOAT));
+    }
+
+    @Override
+    public Optional<Map<String, String>> getConfiguredSimilarityByQuantization() {
+      // no MMS conf-call, so no per-quantization similarity defaults
+      return Optional.empty();
+    }
+
+    public static class Fields {
+      static final Field.Optional<String> REGION =
+          Field.builder("region").stringField().optional().noDefault();
+    }
+
+    @Override
+    public BsonDocument toBson() {
+      return BsonDocumentBuilder.builder()
+          .field(HuggingFaceModelConfig.Fields.MODEL_ID, this.modelId)
+          .field(Fields.REGION, this.region)
+          .field(VoyageModelConfig.Fields.OUTPUT_DIMENSIONS, this.outputDimensions)
+          .field(VoyageModelConfig.Fields.BATCH_SIZE, this.batchSize)
+          .field(VoyageModelConfig.Fields.BATCH_TOKEN_LIMIT, this.batchTokenLimit)
+          .field(
+              VoyageModelConfig.Fields.QUANTIZATION,
+              this.quantization.map(VectorAutoEmbedQuantization::getName))
+          .field(HuggingFaceModelConfig.Fields.NORMALIZE, this.normalize)
+          .build();
+    }
+
+    public static BedrockModelConfig fromBson(DocumentParser parser) throws BsonParseException {
+      BedrockModelConfig config =
+          new BedrockModelConfig(
+              parser.getField(HuggingFaceModelConfig.Fields.MODEL_ID).unwrap(),
+              parser.getField(Fields.REGION).unwrap(),
+              parser.getField(VoyageModelConfig.Fields.OUTPUT_DIMENSIONS).unwrap(),
+              parser.getField(VoyageModelConfig.Fields.BATCH_SIZE).unwrap(),
+              parser.getField(VoyageModelConfig.Fields.BATCH_TOKEN_LIMIT).unwrap(),
+              OpenAiModelConfig.parseQuantization(parser),
+              parser.getField(HuggingFaceModelConfig.Fields.NORMALIZE).unwrap());
+      if (config.outputDimensions.isPresent()
+          && !BedrockApiSchema.TITAN_DIMENSIONS.contains(config.outputDimensions.get())) {
+        return parser
+            .getContext()
+            .handleSemanticError("outputDimensions must be 256, 512 or 1024");
+      }
+      // batches are only split once they reach batchSize, so 0 would never split
+      if (config.batchSize.isPresent() && config.batchSize.get() <= 0) {
+        return parser.getContext().handleSemanticError("batchSize must be positive");
+      }
+      return config;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (o == null || getClass() != o.getClass()) {
+        return false;
+      }
+      BedrockModelConfig that = (BedrockModelConfig) o;
+      return Objects.equals(this.modelId.orElse(null), that.modelId.orElse(null))
+          && Objects.equals(this.region.orElse(null), that.region.orElse(null))
+          && Objects.equals(this.outputDimensions.orElse(null), that.outputDimensions.orElse(null))
+          && Objects.equals(this.batchSize.orElse(null), that.batchSize.orElse(null))
+          && Objects.equals(this.batchTokenLimit.orElse(null), that.batchTokenLimit.orElse(null))
+          && Objects.equals(this.quantization.orElse(null), that.quantization.orElse(null))
+          && Objects.equals(this.normalize.orElse(null), that.normalize.orElse(null));
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(
+          this.modelId.orElse(null),
+          this.region.orElse(null),
+          this.outputDimensions.orElse(null),
+          this.batchSize.orElse(null),
+          this.batchTokenLimit.orElse(null),
+          this.quantization.orElse(null),
+          this.normalize.orElse(null));
+    }
+  }
+
   public interface EmbeddingCredentials extends DocumentEncodable {
     EmbeddingProvider getCredentialProvider();
 
@@ -1439,6 +1600,162 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
     @Override
     public int hashCode() {
       return Objects.hashCode(this.apiToken.orElse(null));
+    }
+  }
+
+  /**
+   * Credentials for {@link EmbeddingProvider#AWS_BEDROCK}. Three modes, picked by which fields are
+   * set:
+   *
+   * <ul>
+   *   <li>{@code accessKeyId} + {@code secretAccessKey} (+ {@code sessionToken} for temporary
+   *       credentials): requests are SigV4-signed with these keys;
+   *   <li>{@code apiKey}: an Amazon Bedrock API key, sent as {@code Authorization: Bearer <key>};
+   *   <li>nothing: requests are SigV4-signed with whatever the AWS default credential chain finds
+   *       (environment, {@code ~/.aws} profile, ECS task role, EKS Pod Identity, EC2 instance
+   *       profile). Sources that need STS (IRSA, assumed-role profiles) are not available: the
+   *       {@code sts} SDK module isn't shipped.
+   * </ul>
+   */
+  public static class BedrockEmbeddingCredentials implements EmbeddingCredentials {
+    public final Optional<String> accessKeyId;
+    public final Optional<String> secretAccessKey;
+    public final Optional<String> sessionToken;
+    public final Optional<String> apiKey;
+
+    public BedrockEmbeddingCredentials(
+        Optional<String> accessKeyId,
+        Optional<String> secretAccessKey,
+        Optional<String> sessionToken,
+        Optional<String> apiKey) {
+      this.accessKeyId = accessKeyId;
+      this.secretAccessKey = secretAccessKey;
+      this.sessionToken = sessionToken;
+      this.apiKey = apiKey;
+    }
+
+    /** Credentials resolved by the AWS default credential chain. */
+    public static BedrockEmbeddingCredentials defaultChain() {
+      return new BedrockEmbeddingCredentials(
+          Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+    }
+
+    public static BedrockEmbeddingCredentials fromBson(DocumentParser parser)
+        throws BsonParseException {
+      BedrockEmbeddingCredentials credentials =
+          new BedrockEmbeddingCredentials(
+              parser.getField(Fields.ACCESS_KEY_ID).unwrap(),
+              parser.getField(Fields.SECRET_ACCESS_KEY).unwrap(),
+              parser.getField(Fields.SESSION_TOKEN).unwrap(),
+              parser.getField(Fields.API_KEY).unwrap());
+      // half a key pair would silently fall back to the default chain and sign as someone else
+      if (isSet(credentials.accessKeyId) != isSet(credentials.secretAccessKey)) {
+        return parser
+            .getContext()
+            .handleSemanticError("accessKeyId and secretAccessKey must be set together");
+      }
+      if (isSet(credentials.sessionToken) && !credentials.hasStaticKeys()) {
+        return parser
+            .getContext()
+            .handleSemanticError("sessionToken requires accessKeyId and secretAccessKey");
+      }
+      if (credentials.hasApiKey() && credentials.hasStaticKeys()) {
+        return parser
+            .getContext()
+            .handleSemanticError("set either apiKey or accessKeyId/secretAccessKey, not both");
+      }
+      return credentials;
+    }
+
+    private static boolean isSet(Optional<String> value) {
+      return value.filter(text -> !text.isBlank()).isPresent();
+    }
+
+    /** True when a non-blank Bedrock API key is configured. */
+    public boolean hasApiKey() {
+      return isSet(this.apiKey);
+    }
+
+    /** True when a non-blank access key pair is configured. */
+    public boolean hasStaticKeys() {
+      return isSet(this.accessKeyId) && isSet(this.secretAccessKey);
+    }
+
+    /** The session token, if a non-blank one is configured. */
+    public Optional<String> configuredSessionToken() {
+      return this.sessionToken.filter(token -> !token.isBlank());
+    }
+
+    @Override
+    public BsonDocument toBson() {
+      return BsonDocumentBuilder.builder()
+          .field(Fields.ACCESS_KEY_ID, this.accessKeyId)
+          .field(Fields.SECRET_ACCESS_KEY, this.secretAccessKey)
+          .field(Fields.SESSION_TOKEN, this.sessionToken)
+          .field(Fields.API_KEY, this.apiKey)
+          .build();
+    }
+
+    @Override
+    public EmbeddingProvider getCredentialProvider() {
+      return EmbeddingProvider.AWS_BEDROCK;
+    }
+
+    @Override
+    public EmbeddingCredentials copySanitized(String placeholder) {
+      return new BedrockEmbeddingCredentials(
+          this.accessKeyId.map(ignored -> placeholder),
+          this.secretAccessKey.map(ignored -> placeholder),
+          this.sessionToken.map(ignored -> placeholder),
+          this.apiKey.map(ignored -> placeholder));
+    }
+
+    @Override
+    public String getCredentialsUuID() {
+      // id for client-side rate limiting; the key id (not the secret) is enough to tell principals
+      // apart, and default-chain credentials share one bucket per model
+      String identity =
+          hasApiKey()
+              ? this.apiKey.orElseThrow()
+              : this.accessKeyId.filter(id -> !id.isBlank()).orElse("aws-bedrock-default-chain");
+      return UUID.nameUUIDFromBytes(
+              Hashing.sha256().hashString(identity, StandardCharsets.UTF_8).asBytes())
+          .toString();
+    }
+
+    public static class Fields {
+      static final Field.Optional<String> ACCESS_KEY_ID =
+          Field.builder("accessKeyId").stringField().optional().noDefault();
+      static final Field.Optional<String> SECRET_ACCESS_KEY =
+          Field.builder("secretAccessKey").stringField().optional().noDefault();
+      static final Field.Optional<String> SESSION_TOKEN =
+          Field.builder("sessionToken").stringField().optional().noDefault();
+      static final Field.Optional<String> API_KEY =
+          Field.builder("apiKey").stringField().optional().noDefault();
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (o == null || getClass() != o.getClass()) {
+        return false;
+      }
+      BedrockEmbeddingCredentials that = (BedrockEmbeddingCredentials) o;
+      return Objects.equals(this.accessKeyId.orElse(null), that.accessKeyId.orElse(null))
+          && Objects.equals(this.secretAccessKey.orElse(null), that.secretAccessKey.orElse(null))
+          && Objects.equals(this.sessionToken.orElse(null), that.sessionToken.orElse(null))
+          && Objects.equals(this.apiKey.orElse(null), that.apiKey.orElse(null));
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(
+          this.accessKeyId.orElse(null),
+          this.secretAccessKey.orElse(null),
+          this.sessionToken.orElse(null),
+          this.apiKey.orElse(null));
     }
   }
 

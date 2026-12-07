@@ -3,6 +3,7 @@ load("//bazel/java:test.bzl", "java_test_suite")
 java_test_suite(
     name = "config",
     srcs = [
+        "BedrockApiSchemaTest.java",
         "EmbeddingConfigFactoryTest.java",
         "EmbeddingModelConfigTest.java",
         "EmbeddingServiceConfigTest.java",

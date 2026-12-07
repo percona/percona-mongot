@@ -121,7 +121,7 @@ public class EmbeddingClientFactory {
                 Tag.of("canonicalModel", embeddingModelConfig.name()),
                 Tag.of("workload", serviceTier.name())));
     return switch (provider) {
-      case EmbeddingProvider.AWS_BEDROCK, EmbeddingProvider.COHERE ->
+      case EmbeddingProvider.COHERE ->
           throw new UnsupportedOperationException("Unsupported cloud provider: " + provider);
       case EmbeddingProvider.VOYAGE -> {
         boolean useFlexTier =
@@ -155,6 +155,13 @@ public class EmbeddingClientFactory {
               this.mongotMetadata);
       case EmbeddingProvider.HUGGINGFACE_INFERENCE ->
           new HuggingFaceClient(
+              embeddingModelConfig,
+              serviceTier,
+              workloadParams,
+              metricsFactory,
+              this.mongotMetadata);
+      case EmbeddingProvider.AWS_BEDROCK ->
+          new BedrockClient(
               embeddingModelConfig,
               serviceTier,
               workloadParams,

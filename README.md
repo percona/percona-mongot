@@ -16,6 +16,9 @@ available at the Percona website. You can also build from source — see
 
 ## Documentation
 
+- [docs/aws-bedrock-embeddings.md](docs/aws-bedrock-embeddings.md) — using Amazon
+  Bedrock (Titan Text Embeddings V2) as an embedding provider for automatic embedding
+  generation
 - [docs/azure-openai-embeddings.md](docs/azure-openai-embeddings.md) — using Azure
   OpenAI as an embedding provider for automatic embedding generation
 - [docs/huggingface-inference-embeddings.md](docs/huggingface-inference-embeddings.md) —

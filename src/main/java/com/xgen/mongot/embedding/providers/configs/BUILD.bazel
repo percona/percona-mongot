@@ -3,6 +3,7 @@ load("//bazel/java:package.bzl", "java_library")
 java_library(
     name = "configs",
     srcs = [
+        "BedrockApiSchema.java",
         "EmbeddingConfigFactory.java",
         "EmbeddingModelCatalog.java",
         "EmbeddingModelConfig.java",
