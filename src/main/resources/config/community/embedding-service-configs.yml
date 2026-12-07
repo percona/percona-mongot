@@ -226,8 +226,9 @@ configs:
   #   https://bedrock-runtime.{region}.amazonaws.com/model/{modelId}/invoke
   # Amazon Titan Text Embeddings V2 is the supported model family.
   #
-  # - modelId is the Bedrock model id (or an inference profile id / ARN).
-  #   modelName is the name used in index definitions; modelId defaults to it.
+  # - modelId is the Bedrock model id (amazon.titan-embed-text-v2:0) or its ARN;
+  #   other Bedrock models are rejected when the catalog loads. modelName is the
+  #   name used in index definitions; modelId defaults to it.
   # - region picks the endpoint and the SigV4 signing scope. When omitted it is
   #   taken from AWS_REGION, ~/.aws/config or instance metadata.
   # - credentials selects how requests are authenticated:

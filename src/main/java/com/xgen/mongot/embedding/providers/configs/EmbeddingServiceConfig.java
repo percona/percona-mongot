@@ -1208,7 +1208,7 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
    * Model config for {@link EmbeddingProvider#AWS_BEDROCK} (Amazon Titan Text Embeddings V2 via
    * {@code InvokeModel}).
    *
-   * <p>{@code modelId} is the Bedrock model id, inference profile id or ARN (e.g. {@code
+   * <p>{@code modelId} is the Bedrock model id or its ARN (e.g. {@code
    * amazon.titan-embed-text-v2:0}); it defaults to the catalog model name. {@code region} picks the
    * {@code bedrock-runtime} endpoint and the SigV4 signing scope; when unset it comes from the AWS
    * default region chain ({@code AWS_REGION}, {@code ~/.aws/config}, instance metadata).
