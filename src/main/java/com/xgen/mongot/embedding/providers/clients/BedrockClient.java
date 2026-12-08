@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -42,6 +43,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.Nullable;
 import org.slf4j.Logger;
@@ -57,6 +59,7 @@ import software.amazon.awssdk.http.auth.aws.signer.AwsV4FamilyHttpSigner;
 import software.amazon.awssdk.http.auth.aws.signer.AwsV4HttpSigner;
 import software.amazon.awssdk.http.auth.spi.signer.HttpSigner;
 import software.amazon.awssdk.http.auth.spi.signer.SignedRequest;
+import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.regions.providers.DefaultAwsRegionProviderChain;
 import software.amazon.awssdk.utils.http.SdkHttpUtils;
 
@@ -105,6 +108,11 @@ public class BedrockClient implements ClientInterface {
   // throttling and too-long texts come in bursts: one log line per this, with a count
   private static final Duration LOG_INTERVAL = Duration.ofMinutes(1);
 
+  // regions in the bundled SDK; a newer region still works, it just gets the typo treatment on DNS
+  // failures
+  private static final Set<String> KNOWN_REGIONS =
+      Region.regions().stream().map(Region::id).collect(Collectors.toUnmodifiableSet());
+
   private static final String REDACTED = "<REDACTED>";
   private static final AwsV4HttpSigner SIGNER = AwsV4HttpSigner.create();
 
@@ -150,8 +158,9 @@ public class BedrockClient implements ClientInterface {
       // from the default chain, which renews temporary credentials; catalog keys never change
       boolean refreshableCredentials,
       String region,
-      // the host is built from the region, not taken from providerEndpoint
-      boolean regionalEndpoint) {
+      // present when the host is built from the region rather than taken from providerEndpoint;
+      // carried per batch so an updateConfig mid-flight can't mix up two regions' state
+      Optional<LookupState> regionalHostLookup) {
 
     /** Secrets that must not leak into logs or error messages. */
     List<String> secrets() {
@@ -179,7 +188,7 @@ public class BedrockClient implements ClientInterface {
   // the default chains can hit instance metadata, so they are looked up once, on first use
   private final LookupState regionLookup = new LookupState();
   private final LookupState credentialsLookup = new LookupState();
-  // replaced when the region or endpoint changes, see updateConfig
+  // replaced when the region or endpoint changes, see updateConfig; batches use the one in Target
   private volatile LookupState regionalHostLookup = new LookupState();
   @Nullable private volatile String cachedDefaultRegion;
   @Nullable private volatile AwsCredentialsProvider cachedDefaultCredentialsProvider;
@@ -574,7 +583,7 @@ public class BedrockClient implements ClientInterface {
         credentials,
         refreshableCredentials,
         region,
-        config.endpoint().isEmpty());
+        config.endpoint().isEmpty() ? Optional.of(this.regionalHostLookup) : Optional.empty());
   }
 
   @VisibleForTesting
@@ -774,9 +783,7 @@ public class BedrockClient implements ClientInterface {
     HttpClient clientForRequest = sent.client();
     try {
       HttpResponse<String> response = sent.response().get();
-      if (target.regionalEndpoint()) {
-        this.regionalHostLookup.succeeded();
-      }
+      target.regionalHostLookup().ifPresent(LookupState::succeeded);
       return response;
     } catch (InterruptedException e) {
       cancelAll(batch);
@@ -789,20 +796,8 @@ public class BedrockClient implements ClientInterface {
           e, EmbeddingProviderTransientException.Reason.THREAD_INTERRUPTED);
     } catch (ExecutionException e) {
       Throwable cause = e.getCause() == null ? e : e.getCause();
-      if (target.regionalEndpoint() && isUnresolvedHost(cause)) {
-        // A region of the right shape that doesn't exist (eu-centrl-1) never resolves. Treated
-        // like a default-chain lookup so the index fails instead of waiting forever, while a DNS
-        // outage on a host that has answered before stays transient.
-        throw lookupFailure(
-            this.regionalHostLookup,
-            String.format(
-                "Cannot resolve %s for Bedrock model %s: check that region %s exists and has"
-                    + " Bedrock (%s)",
-                target.uri().getHost(),
-                this.catalogModelName,
-                target.region(),
-                cause),
-            EmbeddingProviderTransientException.Reason.HTTP_IO_EXCEPTION);
+      if (target.regionalHostLookup().isPresent() && isUnresolvedHost(cause)) {
+        throw unresolvedRegionalHost(target, cause);
       }
       if (cause instanceof HttpTimeoutException) {
         if (cause instanceof HttpConnectTimeoutException) {
@@ -818,6 +813,31 @@ public class BedrockClient implements ClientInterface {
       throw new EmbeddingProviderTransientException(
           cause, EmbeddingProviderTransientException.Reason.HTTP_IO_EXCEPTION);
     }
+  }
+
+  /**
+   * The JDK reports a region that doesn't exist (eu-centrl-1) and a DNS outage the same way. A
+   * region the AWS SDK knows can only be an outage, so it stays transient. Any other name is likely
+   * a typo and is treated like a default-chain lookup: the index fails after the grace window
+   * unless the host has answered since startup.
+   */
+  private RuntimeException unresolvedRegionalHost(Target target, Throwable cause) {
+    String host = target.uri().getHost();
+    if (KNOWN_REGIONS.contains(target.region())) {
+      return new EmbeddingProviderTransientException(
+          String.format(
+              "Cannot resolve %s for Bedrock model %s: DNS or network trouble on the mongot host"
+                  + " (%s)",
+              host, this.catalogModelName, cause),
+          EmbeddingProviderTransientException.Reason.HTTP_IO_EXCEPTION);
+    }
+    return lookupFailure(
+        target.regionalHostLookup().orElseThrow(),
+        String.format(
+            "Cannot resolve %s for Bedrock model %s: check that region %s exists and has Bedrock"
+                + " (%s)",
+            host, this.catalogModelName, target.region(), cause),
+        EmbeddingProviderTransientException.Reason.HTTP_IO_EXCEPTION);
   }
 
   /** The JDK client reports an unknown host as ConnectException caused by this. */
@@ -856,8 +876,9 @@ public class BedrockClient implements ClientInterface {
     if (actualDimensions != expectedDimensions) {
       throw new EmbeddingProviderNonTransientException(
           String.format(
-              "Model %s returned %d-dimensional vectors but the index expects %d; set the catalog"
-                  + " outputDimensions to a dimension the model supports",
+              "Model %s returned %d-dimensional vectors but the index expects %d: the endpoint is"
+                  + " probably not Amazon Titan Text Embeddings V2, check modelId and"
+                  + " providerEndpoint",
               this.catalogModelName, actualDimensions, expectedDimensions));
     }
     return new Embedded(

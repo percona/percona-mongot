@@ -246,6 +246,64 @@ public class AutoEmbeddingIndexValidatorTest {
   }
 
   @Test
+  public void validate_bedrockSearchIndexUnsupportedDimensions_throws() {
+    registerBedrockModel();
+    SearchIndexDefinition searchIndex =
+        searchIndexWithMappings(
+            "searchIndex",
+            DocumentFieldDefinitionBuilder.builder()
+                .dynamic(false)
+                .field(
+                    "description",
+                    FieldDefinitionBuilder.builder()
+                        .searchAutoEmbed(
+                            new SearchAutoEmbedFieldDefinition(
+                                autoEmbedSpecification(BEDROCK_MODEL, 768)))
+                        .build())
+                .build());
+
+    InvalidIndexDefinitionException exception =
+        assertThrows(
+            InvalidIndexDefinitionException.class,
+            () -> AutoEmbeddingIndexValidator.validate(searchIndex));
+
+    assertThat(exception).hasMessageThat().contains("numDimensions 768");
+    assertThat(exception).hasMessageThat().contains("[256, 512, 1024]");
+  }
+
+  @Test
+  public void validate_bedrockWithoutNumDimensions_takesCatalogDefaultAndSucceeds()
+      throws Exception {
+    registerBedrockModel();
+    BsonDocument fieldBson =
+        BsonDocument.parse(
+            "{type: 'autoEmbed', path: 'autoEmbedField', model: '"
+                + BEDROCK_MODEL
+                + "', modality: 'text'}");
+    try (var parser = BsonDocumentParser.fromRoot(fieldBson).build()) {
+      VectorAutoEmbedFieldDefinition field =
+          (VectorAutoEmbedFieldDefinition) VectorIndexFieldDefinition.fromBson(parser);
+
+      assertThat(field.specification().numDimensions()).isEqualTo(1024);
+      assertThat(field.specification().autoEmbedQuantization())
+          .isEqualTo(VectorAutoEmbedQuantization.FLOAT);
+      AutoEmbeddingIndexValidator.validate(createVectorIndexWithFields(List.of(field)));
+    }
+  }
+
+  @Test
+  public void getSupportedQuantizations_onlyBedrockRestricts() {
+    registerBedrockModel();
+
+    assertThat(EmbeddingModelCatalog.getSupportedQuantizations(BEDROCK_MODEL))
+        .isEqualTo(Optional.of(List.of(VectorAutoEmbedQuantization.FLOAT)));
+    assertThat(EmbeddingModelCatalog.getSupportedQuantizations(REGISTERED_MODEL))
+        .isEqualTo(Optional.empty());
+    assertThat(EmbeddingModelCatalog.getSupportedQuantizations(UNREGISTERED_MODEL))
+        .isEqualTo(Optional.empty());
+  }
+
+  @Test
   public void validate_voyageNonFloatQuantization_succeeds()
       throws InvalidIndexDefinitionException {
     VectorIndexDefinition vectorIndex =

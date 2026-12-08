@@ -329,6 +329,21 @@ public class EmbeddingConfigFactoryTest {
   }
 
   @Test
+  public void getModelConfig_bedrock_nonFloatQuantization_throws() throws Exception {
+    // it would be the default of every index on the model, and each of those would be rejected
+    for (String quantization : new String[] {"scalar", "binary", "binaryNoRescore"}) {
+      assertThrows(
+          "quantization " + quantization,
+          BsonParseException.class,
+          () -> modelConfig(tagged("AWS_BEDROCK", "{quantization: '" + quantization + "'}")));
+    }
+    assertEquals(
+        Optional.of(VectorAutoEmbedQuantization.FLOAT),
+        ((BedrockModelConfig) modelConfig(tagged("AWS_BEDROCK", "{quantization: 'float'}")))
+            .getConfiguredQuantization());
+  }
+
+  @Test
   public void getModelConfig_bedrock_unsupportedDimensions_throws() {
     for (int dimensions : new int[] {0, 384, 768, 1536}) {
       assertThrows(

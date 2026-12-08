@@ -1327,6 +1327,11 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
             .getContext()
             .handleSemanticError("outputDimensions must be 256, 512 or 1024");
       }
+      // it becomes the default of every index on this model, and the client only does float
+      if (config.quantization.isPresent()
+          && config.quantization.get() != VectorAutoEmbedQuantization.FLOAT) {
+        return parser.getContext().handleSemanticError("quantization must be float");
+      }
       // it becomes the endpoint host name
       if (config.configuredRegion().isPresent()
           && !BedrockApiSchema.isRegionName(config.configuredRegion().get())) {

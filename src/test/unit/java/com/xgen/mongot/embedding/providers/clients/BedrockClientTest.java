@@ -1501,6 +1501,32 @@ public class BedrockClientTest {
     }
   }
 
+  private static EmbeddingModelConfig bedrockModelIn(
+      String region, BedrockEmbeddingCredentials credentials) {
+    return bedrockModel(
+        modelConfig(Optional.of(MODEL_ID), Optional.of(region), Optional.empty()),
+        credentials,
+        Optional.empty());
+  }
+
+  private static BedrockClient clientIn(String region, Clock clock) {
+    return newClient(
+        bedrockModelIn(region, staticKeys()),
+        BedrockClientTest::noDefaultCredentials,
+        BedrockClientTest::noDefaultRegion,
+        new SimpleMeterRegistry(),
+        clock);
+  }
+
+  /** Answers until {@code resolves} is cleared, then fails as an unknown host. */
+  private static HttpClient httpClientResolvingWhile(AtomicBoolean resolves) throws Exception {
+    return httpClient(
+        ignored ->
+            resolves.get()
+                ? CompletableFuture.completedFuture(ok())
+                : CompletableFuture.failedFuture(unresolvedHost()));
+  }
+
   /** What the JDK client fails with when the host name doesn't resolve. */
   private static ConnectException unresolvedHost() {
     ConnectException failure = new ConnectException();
@@ -1512,16 +1538,7 @@ public class BedrockClientTest {
   public void embed_regionalHostNeverResolves_nonTransientAfterGrace() throws Exception {
     // eu-centrl-1 passes the region check but has no Bedrock host
     ManualClock clock = new ManualClock();
-    BedrockClient client =
-        newClient(
-            bedrockModel(
-                modelConfig(Optional.of(MODEL_ID), Optional.of("eu-centrl-1"), Optional.empty()),
-                staticKeys(),
-                Optional.empty()),
-            BedrockClientTest::noDefaultCredentials,
-            BedrockClientTest::noDefaultRegion,
-            new SimpleMeterRegistry(),
-            clock);
+    BedrockClient client = clientIn("eu-centrl-1", clock);
     BedrockClient.injectHttpClient(client, httpClientFailing(unresolvedHost()));
 
     EmbeddingProviderTransientException early =
@@ -1543,23 +1560,12 @@ public class BedrockClientTest {
 
   @Test
   public void embed_regionalHostStopsResolvingAfterSuccess_staysTransient() throws Exception {
-    // a DNS outage, not a typo: the host has answered before
+    // a DNS outage, not a typo: the host has answered before. A region the SDK doesn't know, so
+    // only that answer keeps it transient.
     ManualClock clock = new ManualClock();
-    BedrockClient client =
-        newClient(
-            bedrockModel(staticKeys()),
-            BedrockClientTest::noDefaultCredentials,
-            BedrockClientTest::noDefaultRegion,
-            new SimpleMeterRegistry(),
-            clock);
+    BedrockClient client = clientIn("eu-centrl-1", clock);
     AtomicBoolean resolves = new AtomicBoolean(true);
-    BedrockClient.injectHttpClient(
-        client,
-        httpClient(
-            ignored ->
-                resolves.get()
-                    ? CompletableFuture.completedFuture(ok())
-                    : CompletableFuture.failedFuture(unresolvedHost())));
+    BedrockClient.injectHttpClient(client, httpClientResolvingWhile(resolves));
 
     client.embed(List.of("hello"), context(DIMS));
     resolves.set(false);
@@ -1568,6 +1574,83 @@ public class BedrockClientTest {
     assertThrows(
         EmbeddingProviderTransientException.class,
         () -> client.embed(List.of("hello"), context(DIMS)));
+  }
+
+  @Test
+  public void embed_knownRegionNeverResolves_staysTransient() throws Exception {
+    // us-east-1 exists, so an unresolvable host is DNS trouble even right after a restart
+    ManualClock clock = new ManualClock();
+    BedrockClient client = clientIn("us-east-1", clock);
+    BedrockClient.injectHttpClient(client, httpClientFailing(unresolvedHost()));
+
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+    clock.advance(BedrockClient.DEFAULT_CHAIN_GRACE.multipliedBy(2));
+    EmbeddingProviderTransientException e =
+        assertThrows(
+            EmbeddingProviderTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertEquals(EmbeddingProviderTransientException.Reason.HTTP_IO_EXCEPTION, e.getReason());
+    assertTrue(e.getMessage(), e.getMessage().contains("DNS or network trouble"));
+  }
+
+  @Test
+  public void updateConfig_sameRegion_keepsHostState() throws Exception {
+    ManualClock clock = new ManualClock();
+    BedrockClient client = clientIn("eu-centrl-1", clock);
+    AtomicBoolean resolves = new AtomicBoolean(true);
+    BedrockClient.injectHttpClient(client, httpClientResolvingWhile(resolves));
+    client.embed(List.of("hello"), context(DIMS));
+
+    // e.g. rotated keys: the host is the same and has already answered
+    client.updateConfig(bedrockModelIn("eu-centrl-1", sessionKeys()).query());
+    resolves.set(false);
+    clock.advance(BedrockClient.DEFAULT_CHAIN_GRACE.multipliedBy(2));
+
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+  }
+
+  @Test
+  public void updateConfig_answerFromPreviousRegion_doesNotCountForNewRegion() throws Exception {
+    // the batch was sent to the old region and answers after the switch
+    ManualClock clock = new ManualClock();
+    BedrockClient client = clientIn("eu-centrl-1", clock);
+    CompletableFuture<HttpResponse<String>> held = new CompletableFuture<>();
+    CountDownLatch sent = new CountDownLatch(1);
+    AtomicBoolean resolves = new AtomicBoolean(true);
+    BedrockClient.injectHttpClient(
+        client,
+        httpClient(
+            ignored -> {
+              if (!resolves.get()) {
+                return CompletableFuture.failedFuture(unresolvedHost());
+              }
+              sent.countDown();
+              return held;
+            }));
+    CompletableFuture<List<VectorOrError>> batch =
+        CompletableFuture.supplyAsync(() -> client.embed(List.of("hello"), context(DIMS)));
+    assertTrue(sent.await(10, TimeUnit.SECONDS));
+
+    client.updateConfig(bedrockModelIn("eu-westt-9", staticKeys()).query());
+    held.complete(ok());
+    batch.get(10, TimeUnit.SECONDS);
+    resolves.set(false);
+
+    // the new region's own grace window starts with its first failure
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+    clock.advance(BedrockClient.DEFAULT_CHAIN_GRACE);
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+    assertTrue(e.getMessage(), e.getMessage().contains("region eu-westt-9"));
   }
 
   @Test

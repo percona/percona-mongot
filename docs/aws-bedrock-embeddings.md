@@ -131,11 +131,17 @@ name (`us-east-1`, `eu-central-2`, `us-gov-west-1`, `cn-north-1`). Anything else
 rejected when the catalog is loaded, and a region from `AWS_REGION` or a profile that
 isn't one fails the index without sending anything.
 
-A name of the right shape that isn't a real region (`eu-centrl-1`) has no Bedrock host.
-mongot retries for 5 minutes in case DNS is not ready yet, then fails the index with
-`Cannot resolve bedrock-runtime.… for Bedrock model …`. Once the host has answered, a
-later DNS failure is an outage and is retried for as long as it lasts, as with the
-credentials lookup above.
+When the Bedrock host for the region doesn't resolve, mongot can't tell a DNS outage from
+a region that doesn't exist, so it goes by the name:
+
+- A region the bundled AWS SDK knows (`us-east-1` and the other regions that existed
+  when the SDK was released): a DNS outage. It is retried for as long as it lasts and
+  the index waits at its checkpoint.
+- Any other name, such as a typo (`eu-centrl-1`) or a region newer than the SDK: retried
+  for 5 minutes, then the index fails with `Cannot resolve bedrock-runtime.… for Bedrock
+  model …: check that region … exists`. If the host has answered since mongot started,
+  the failure is treated as an outage instead. That memory doesn't survive a restart, so a
+  DNS outage longer than 5 minutes right after a restart fails indexes on such a region.
 
 The region belongs under `modelConfig`. A `region` placed directly under `config` is
 accepted by the catalog parser but not used by this provider.
@@ -182,13 +188,22 @@ the catalog.
 | `modelConfig.batchSize` | no | Titan embeds one text per call, so mongot sends a batch as this many **concurrent** requests (default 8). Must be positive. Raise it for faster initial syncs if your Bedrock quota allows; lower it if you see throttling. |
 | `modelConfig.batchTokenLimit` | no | Estimated-token cap for one batch (default 65536). Must be positive. |
 | `modelConfig.normalize` | no | Sent only when set; Titan normalizes vectors by default. |
-| `modelConfig.quantization` | no | Only `float` is supported; an index that ends up with another quantization is rejected when it is created. |
+| `modelConfig.quantization` | no | Only `float` is accepted; any other value is rejected when the catalog is loaded. An index that asks for another quantization is rejected when it is created. |
 | `credentials.*` | no | See [Credentials](#credentials). |
 | `providerEndpoint` | no | Replaces the base URL of the endpoint (see [Custom endpoints](#custom-endpoints)). |
 
-A Bedrock entry that fails any of these checks is not skipped on its own: mongot drops
-the whole catalog, so no embedding model, Voyage included, is usable until it is fixed.
-The mongot log has `Failed to parse embedding configuration` with the reason.
+A Bedrock entry that fails any of these checks is not skipped on its own: the whole file
+it is in is rejected, with the reason in the mongot log. What happens next depends on
+where the file comes from:
+
+- the catalog bundled into mongot (`Failed to parse embedding configuration`), or a file
+  set with `embedding.modelConfigFile` (`Failed to load embedding configuration from
+  explicit modelConfigFile …`): no embedding model, Voyage included, is usable until it
+  is fixed;
+- a file passed with the `mongot.embeddingModelConfigFile` system property (`Failed to
+  load embedding configuration from on-disk catalog …; falling back to the bundled
+  catalog`): mongot uses the bundled catalog instead, so its models keep working but your
+  Bedrock entry is missing.
 
 Per-workload overrides (`query`, `collectionScan`, `changeStream`) accept `modelConfig`
 and `credentials` blocks just like the other providers. For example, you can lower
@@ -291,7 +306,8 @@ bill) again. Under sustained throttling a smaller `batchSize` wastes less.
 | `No AWS region configured for Bedrock model …` | Set `modelConfig.region`, or `AWS_REGION` in mongot's environment. Retried like the credentials lookup above. |
 | `region must be an AWS region name such as us-east-1` (catalog load) | Fix `modelConfig.region`. |
 | `Region '…' for Bedrock model … is not an AWS region name` | `AWS_REGION` or the AWS profile holds something else. The index fails. |
-| `Cannot resolve bedrock-runtime.… for Bedrock model …` | The region doesn't exist (a typo such as `eu-centrl-1`), or DNS doesn't work on the host. Retried for 5 minutes before the index fails; retried indefinitely if the host answered earlier (see [Region](#region)). |
+| `Cannot resolve bedrock-runtime.… for Bedrock model …: DNS or network trouble` | DNS doesn't work on the mongot host. Retried for as long as it lasts. |
+| `Cannot resolve bedrock-runtime.… for Bedrock model …: check that region … exists` | The region doesn't exist (a typo such as `eu-centrl-1`), or DNS doesn't work. Retried for 5 minutes before the index fails; see [Region](#region). |
 | `Bedrock rejected the credentials (HTTP 403 AccessDeniedException …)` | The principal lacks `bedrock:InvokeModel` on the model, or the account has no access to the model in that region. |
 | `Bedrock rejected the credentials (HTTP 403 InvalidSignatureException …)` | Wrong `secretAccessKey`, or the system clock is skewed. |
 | `Bedrock rejected the credentials (HTTP 403 UnrecognizedClientException …)` | Wrong `accessKeyId`, a missing or stale `sessionToken`, or an invalid `apiKey`. |
@@ -325,7 +341,7 @@ Client metrics (prefix `embeddingClient`, tagged `provider`, `canonicalModel` an
 
 | Metric | Counts |
 | --- | --- |
-| `embeddingProviderErrors` | Failed batch attempts that will be retried: throttling, timeouts, 5xx, network errors. Tags `exceptionType`, `reason` (e.g. `rate_limit_exceeded`, `http_non_ok_status`, `http_io_exception`), `errorCode` (HTTP status, `429` for throttling, `408` for timeouts, `none` without one) and `rebatchAttempt`. Failed credentials and region lookups show up as `reason="unknown"`, `errorCode="none"`. Same name and tags as the Voyage counter. |
+| `embeddingProviderErrors` | Failed batch attempts that will be retried: throttling, timeouts, 5xx, network errors. Tags `exceptionType`, `reason` (e.g. `rate_limit_exceeded`, `http_non_ok_status`, `http_io_exception`), `errorCode` (HTTP status, `429` for throttling, `408` for timeouts, `none` without one) and `rebatchAttempt`. Failed credentials and region lookups show up as `reason="unknown"`, `errorCode="none"`; a Bedrock host that doesn't resolve as `reason="http_io_exception"`, `errorCode="none"`. Same name and tags as the Voyage counter. |
 | `inputTooLongCounter` | Texts over Titan's limits, by `limit`: `characters` (not sent) or `tokens` (rejected by Bedrock). See [Long texts](#long-texts). |
 | `invalidRequestCounter` | Requests rejected for non-retryable reasons (4xx). |
 | `inputTokenDistribution` | Tokens Bedrock counted (`inputTextTokenCount`) per batch. |
