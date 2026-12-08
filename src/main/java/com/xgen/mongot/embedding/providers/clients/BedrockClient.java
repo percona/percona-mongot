@@ -108,10 +108,16 @@ public class BedrockClient implements ClientInterface {
   // throttling and too-long texts come in bursts: one log line per this, with a count
   private static final Duration LOG_INTERVAL = Duration.ofMinutes(1);
 
-  // regions in the bundled SDK; a newer region still works, it just gets the typo treatment on DNS
-  // failures
+  // regions in the bundled SDK whose host is bedrock-runtime.<region>.amazonaws.com; China, ISO and
+  // the *-global ids never resolve under that name. A newer region still works, it just gets the
+  // typo treatment on DNS failures
   private static final Set<String> KNOWN_REGIONS =
-      Region.regions().stream().map(Region::id).collect(Collectors.toUnmodifiableSet());
+      Region.regions().stream()
+          .filter(region -> !region.isGlobalRegion())
+          .filter(region -> region.metadata() != null)
+          .filter(region -> "amazonaws.com".equals(region.metadata().partition().dnsSuffix()))
+          .map(Region::id)
+          .collect(Collectors.toUnmodifiableSet());
 
   private static final String REDACTED = "<REDACTED>";
   private static final AwsV4HttpSigner SIGNER = AwsV4HttpSigner.create();
@@ -148,7 +154,22 @@ public class BedrockClient implements ClientInterface {
       Optional<String> region,
       Optional<String> apiKey,
       Optional<AwsCredentials> staticCredentials,
-      Optional<Boolean> normalize) {}
+      Optional<Boolean> normalize,
+      // whether the host built from region has ever answered; lives here so a batch always gets
+      // the state of the host it sends to
+      LookupState regionalHostLookup) {
+
+    RequestConfig withNewHostLookup() {
+      return new RequestConfig(
+          this.modelId,
+          this.endpoint,
+          this.region,
+          this.apiKey,
+          this.staticCredentials,
+          this.normalize,
+          new LookupState());
+    }
+  }
 
   /** Where one batch goes and how it is authenticated, resolved once per {@link #embed}. */
   private record Target(
@@ -158,8 +179,7 @@ public class BedrockClient implements ClientInterface {
       // from the default chain, which renews temporary credentials; catalog keys never change
       boolean refreshableCredentials,
       String region,
-      // present when the host is built from the region rather than taken from providerEndpoint;
-      // carried per batch so an updateConfig mid-flight can't mix up two regions' state
+      // present when the host is built from the region rather than taken from providerEndpoint
       Optional<LookupState> regionalHostLookup) {
 
     /** Secrets that must not leak into logs or error messages. */
@@ -188,8 +208,6 @@ public class BedrockClient implements ClientInterface {
   // the default chains can hit instance metadata, so they are looked up once, on first use
   private final LookupState regionLookup = new LookupState();
   private final LookupState credentialsLookup = new LookupState();
-  // replaced when the region or endpoint changes, see updateConfig; batches use the one in Target
-  private volatile LookupState regionalHostLookup = new LookupState();
   @Nullable private volatile String cachedDefaultRegion;
   @Nullable private volatile AwsCredentialsProvider cachedDefaultCredentialsProvider;
 
@@ -233,7 +251,8 @@ public class BedrockClient implements ClientInterface {
     this.clock = clock;
     this.httpClient = newHttpClient();
     this.httpClientCreatedEpochMs = System.currentTimeMillis();
-    this.requestConfig = buildRequestConfig(this.catalogModelName, workloadParams);
+    this.requestConfig =
+        buildRequestConfig(this.catalogModelName, workloadParams, new LookupState());
     LOG.debug(
         "Initialized Bedrock client: model={}, modelId={}, region={}, tier={}, auth={}",
         this.catalogModelName,
@@ -488,13 +507,13 @@ public class BedrockClient implements ClientInterface {
   @Override
   public void updateConfig(EmbeddingModelConfig.ConsolidatedWorkloadParams workloadParams) {
     RequestConfig previous = this.requestConfig;
-    RequestConfig updated = buildRequestConfig(this.catalogModelName, workloadParams);
-    this.requestConfig = updated;
-    if (!previous.region().equals(updated.region())
-        || !previous.endpoint().equals(updated.endpoint())) {
-      // a new host has to prove itself again
-      this.regionalHostLookup = new LookupState();
-    }
+    RequestConfig updated =
+        buildRequestConfig(this.catalogModelName, workloadParams, previous.regionalHostLookup());
+    // a new host has to prove itself again
+    this.requestConfig =
+        previous.region().equals(updated.region()) && previous.endpoint().equals(updated.endpoint())
+            ? updated
+            : updated.withNewHostLookup();
   }
 
   @VisibleForTesting
@@ -503,7 +522,9 @@ public class BedrockClient implements ClientInterface {
   }
 
   private static RequestConfig buildRequestConfig(
-      String catalogModelName, EmbeddingModelConfig.ConsolidatedWorkloadParams workloadParams) {
+      String catalogModelName,
+      EmbeddingModelConfig.ConsolidatedWorkloadParams workloadParams,
+      LookupState regionalHostLookup) {
     Optional<EmbeddingServiceConfig.BedrockModelConfig> modelConfig =
         workloadParams.modelConfig() instanceof EmbeddingServiceConfig.BedrockModelConfig bedrock
             ? Optional.of(bedrock)
@@ -525,7 +546,8 @@ public class BedrockClient implements ClientInterface {
         credentials
             .filter(EmbeddingServiceConfig.BedrockEmbeddingCredentials::hasStaticKeys)
             .map(BedrockClient::staticCredentials),
-        modelConfig.flatMap(config -> config.normalize));
+        modelConfig.flatMap(config -> config.normalize),
+        regionalHostLookup);
   }
 
   private static AwsCredentials staticCredentials(
@@ -583,7 +605,7 @@ public class BedrockClient implements ClientInterface {
         credentials,
         refreshableCredentials,
         region,
-        config.endpoint().isEmpty() ? Optional.of(this.regionalHostLookup) : Optional.empty());
+        config.endpoint().isEmpty() ? Optional.of(config.regionalHostLookup()) : Optional.empty());
   }
 
   @VisibleForTesting
@@ -817,17 +839,18 @@ public class BedrockClient implements ClientInterface {
 
   /**
    * The JDK reports a region that doesn't exist (eu-centrl-1) and a DNS outage the same way. A
-   * region the AWS SDK knows can only be an outage, so it stays transient. Any other name is likely
-   * a typo and is treated like a default-chain lookup: the index fails after the grace window
-   * unless the host has answered since startup.
+   * region the AWS SDK knows is almost always an outage, so it stays transient (ap-east-1 has no
+   * Bedrock host at all, hence the hint in the message). Any other name is likely a typo and is
+   * treated like a default-chain lookup: the index fails after the grace window unless the host has
+   * answered since startup.
    */
   private RuntimeException unresolvedRegionalHost(Target target, Throwable cause) {
     String host = target.uri().getHost();
     if (KNOWN_REGIONS.contains(target.region())) {
       return new EmbeddingProviderTransientException(
           String.format(
-              "Cannot resolve %s for Bedrock model %s: DNS or network trouble on the mongot host"
-                  + " (%s)",
+              "Cannot resolve %s for Bedrock model %s: DNS or network trouble on the mongot host,"
+                  + " or no Bedrock in this region (%s)",
               host, this.catalogModelName, cause),
           EmbeddingProviderTransientException.Reason.HTTP_IO_EXCEPTION);
     }

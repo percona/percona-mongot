@@ -1597,6 +1597,22 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_chinaRegionNeverResolves_nonTransientAfterGrace() throws Exception {
+    // known to the SDK, but its hosts live under amazonaws.com.cn, so the built one never resolves
+    ManualClock clock = new ManualClock();
+    BedrockClient client = clientIn("cn-north-1", clock);
+    BedrockClient.injectHttpClient(client, httpClientFailing(unresolvedHost()));
+
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+    clock.advance(BedrockClient.DEFAULT_CHAIN_GRACE);
+    assertThrows(
+        EmbeddingProviderNonTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+  }
+
+  @Test
   public void updateConfig_sameRegion_keepsHostState() throws Exception {
     ManualClock clock = new ManualClock();
     BedrockClient client = clientIn("eu-centrl-1", clock);
@@ -1607,11 +1623,68 @@ public class BedrockClientTest {
     // e.g. rotated keys: the host is the same and has already answered
     client.updateConfig(bedrockModelIn("eu-centrl-1", sessionKeys()).query());
     resolves.set(false);
+
+    // a fresh state would also pass the first failure, as the start of its grace window
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
     clock.advance(BedrockClient.DEFAULT_CHAIN_GRACE.multipliedBy(2));
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+  }
+
+  @Test
+  public void updateConfig_whileBatchResolvesCredentials_answerCountsForOldRegionOnly()
+      throws Exception {
+    // the batch has read the old config and waits on instance metadata when the region changes
+    CountDownLatch resolving = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicBoolean firstLookup = new AtomicBoolean(true);
+    AwsCredentialsProvider slow =
+        () -> {
+          if (firstLookup.getAndSet(false)) {
+            resolving.countDown();
+            try {
+              release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          }
+          return AwsBasicCredentials.create("AKIDLATER", "later-secret");
+        };
+    ManualClock clock = new ManualClock();
+    BedrockClient client =
+        newClient(
+            bedrockModelIn("eu-centrl-1", BedrockEmbeddingCredentials.defaultChain()),
+            () -> slow,
+            BedrockClientTest::noDefaultRegion,
+            new SimpleMeterRegistry(),
+            clock);
+    AtomicBoolean resolves = new AtomicBoolean(true);
+    HttpClient http = httpClientResolvingWhile(resolves);
+    BedrockClient.injectHttpClient(client, http);
+    CompletableFuture<List<VectorOrError>> batch =
+        CompletableFuture.supplyAsync(() -> client.embed(List.of("hello"), context(DIMS)));
+    assertTrue(resolving.await(10, TimeUnit.SECONDS));
+
+    client.updateConfig(
+        bedrockModelIn("eu-westt-9", BedrockEmbeddingCredentials.defaultChain()).query());
+    release.countDown();
+    batch.get(10, TimeUnit.SECONDS);
+    HttpRequest sent = captureRequests(http, 1).get(0);
+    assertEquals("bedrock-runtime.eu-centrl-1.amazonaws.com", sent.uri().getHost());
+    resolves.set(false);
 
     assertThrows(
         EmbeddingProviderTransientException.class,
         () -> client.embed(List.of("hello"), context(DIMS)));
+    clock.advance(BedrockClient.DEFAULT_CHAIN_GRACE);
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+    assertTrue(e.getMessage(), e.getMessage().contains("region eu-westt-9"));
   }
 
   @Test

@@ -134,10 +134,13 @@ isn't one fails the index without sending anything.
 When the Bedrock host for the region doesn't resolve, mongot can't tell a DNS outage from
 a region that doesn't exist, so it goes by the name:
 
-- A region the bundled AWS SDK knows (`us-east-1` and the other regions that existed
-  when the SDK was released): a DNS outage. It is retried for as long as it lasts and
-  the index waits at its checkpoint.
-- Any other name, such as a typo (`eu-centrl-1`) or a region newer than the SDK: retried
+- A commercial or GovCloud region the bundled AWS SDK knows (`us-east-1` and the other
+  regions that existed when the SDK was released): a DNS outage. It is retried for as long
+  as it lasts and the index waits at its checkpoint. The one exception is `ap-east-1`,
+  which has no Bedrock host at all; the error message says so, but the index keeps waiting
+  rather than failing.
+- Any other name, such as a typo (`eu-centrl-1`), a region newer than the SDK, or a China
+  or ISO region (their hosts aren't under `amazonaws.com`; use `providerEndpoint`): retried
   for 5 minutes, then the index fails with `Cannot resolve bedrock-runtime.… for Bedrock
   model …: check that region … exists`. If the host has answered since mongot started,
   the failure is treated as an outage instead. That memory doesn't survive a restart, so a
@@ -306,7 +309,7 @@ bill) again. Under sustained throttling a smaller `batchSize` wastes less.
 | `No AWS region configured for Bedrock model …` | Set `modelConfig.region`, or `AWS_REGION` in mongot's environment. Retried like the credentials lookup above. |
 | `region must be an AWS region name such as us-east-1` (catalog load) | Fix `modelConfig.region`. |
 | `Region '…' for Bedrock model … is not an AWS region name` | `AWS_REGION` or the AWS profile holds something else. The index fails. |
-| `Cannot resolve bedrock-runtime.… for Bedrock model …: DNS or network trouble` | DNS doesn't work on the mongot host. Retried for as long as it lasts. |
+| `Cannot resolve bedrock-runtime.… for Bedrock model …: DNS or network trouble on the mongot host, or no Bedrock in this region` | DNS doesn't work on the mongot host, or the region has no Bedrock host (`ap-east-1`). Retried for as long as it lasts; see [Region](#region). |
 | `Cannot resolve bedrock-runtime.… for Bedrock model …: check that region … exists` | The region doesn't exist (a typo such as `eu-centrl-1`), or DNS doesn't work. Retried for 5 minutes before the index fails; see [Region](#region). |
 | `Bedrock rejected the credentials (HTTP 403 AccessDeniedException …)` | The principal lacks `bedrock:InvokeModel` on the model, or the account has no access to the model in that region. |
 | `Bedrock rejected the credentials (HTTP 403 InvalidSignatureException …)` | Wrong `secretAccessKey`, or the system clock is skewed. |
