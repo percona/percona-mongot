@@ -2,6 +2,7 @@ package com.xgen.mongot.embedding.providers.config;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -9,6 +10,7 @@ import com.xgen.mongot.embedding.providers.configs.EmbeddingConfigFactory;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EmbeddingCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EmbeddingProvider;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EntraIdCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.HuggingFaceEmbeddingCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.HuggingFaceModelConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.ModelConfig;
@@ -52,6 +54,165 @@ public class EmbeddingConfigFactoryTest {
   public void getCredentials_openAiCompatible() throws Exception {
     EmbeddingCredentials creds = credentials(tagged("OPENAI_COMPATIBLE", "{apiKey: 'sk-1'}"));
     assertEquals(new OpenAiEmbeddingCredentials(Optional.of("sk-1")), creds);
+  }
+
+  @Test
+  public void getCredentials_openAiCompatibleWithEntraIdClientSecret_defaultsScope()
+      throws Exception {
+    EmbeddingCredentials creds =
+        credentials(
+            tagged(
+                "OPENAI_COMPATIBLE",
+                "{entraId: {type: 'clientSecret', tenantId: 'contoso.onmicrosoft.com',"
+                    + " clientId: 'app-id', clientSecretFile: '/etc/mongot/entra-secret'}}"));
+
+    EntraIdCredentials expected =
+        new EntraIdCredentials(
+            EntraIdCredentials.Type.CLIENT_SECRET,
+            Optional.of("contoso.onmicrosoft.com"),
+            Optional.of("app-id"),
+            Optional.of("/etc/mongot/entra-secret"),
+            Optional.empty(),
+            "https://ai.azure.com/.default");
+    assertEquals(
+        new OpenAiEmbeddingCredentials(Optional.empty(), Optional.empty(), Optional.of(expected)),
+        creds);
+  }
+
+  @Test
+  public void getCredentials_openAiCompatibleWithEntraIdWorkloadIdentity_parses() throws Exception {
+    OpenAiEmbeddingCredentials creds =
+        (OpenAiEmbeddingCredentials)
+            credentials(
+                tagged(
+                    "OPENAI_COMPATIBLE",
+                    "{entraId: {type: 'workloadIdentity', tenantId: 't', clientId: 'c',"
+                        + " federatedTokenFile: '/var/run/token', scope: 'https://x/.default'}}"));
+
+    EntraIdCredentials entraId = creds.entraId.orElseThrow();
+    assertEquals(EntraIdCredentials.Type.WORKLOAD_IDENTITY, entraId.type());
+    assertEquals(Optional.of("/var/run/token"), entraId.federatedTokenFile());
+    assertEquals("https://x/.default", entraId.scope());
+  }
+
+  @Test
+  public void getCredentials_openAiCompatibleWithEntraIdManagedIdentity_parses() throws Exception {
+    OpenAiEmbeddingCredentials creds =
+        (OpenAiEmbeddingCredentials)
+            credentials(tagged("OPENAI_COMPATIBLE", "{entraId: {type: 'managedIdentity'}}"));
+
+    assertEquals(EntraIdCredentials.Type.MANAGED_IDENTITY, creds.entraId.orElseThrow().type());
+  }
+
+  @Test
+  public void getCredentials_apiKeyAndEntraId_throws() {
+    BsonDocument doc =
+        tagged("OPENAI_COMPATIBLE", "{apiKey: 'sk-1', entraId: {type: 'managedIdentity'}}");
+
+    assertThrows(BsonParseException.class, () -> credentials(doc));
+  }
+
+  @Test
+  public void getCredentials_authHeaderNameAndEntraId_throws() {
+    BsonDocument doc =
+        tagged(
+            "OPENAI_COMPATIBLE", "{authHeaderName: 'api-key', entraId: {type: 'managedIdentity'}}");
+
+    assertThrows(BsonParseException.class, () -> credentials(doc));
+  }
+
+  @Test
+  public void getCredentials_entraIdUnknownField_throws() {
+    BsonDocument doc =
+        tagged("OPENAI_COMPATIBLE", "{entraId: {type: 'managedIdentity', clientSecret: 'x'}}");
+
+    assertThrows(BsonParseException.class, () -> credentials(doc));
+  }
+
+  @Test
+  public void getCredentials_entraIdClientSecretWithoutSecretFile_throws() {
+    BsonDocument doc =
+        tagged(
+            "OPENAI_COMPATIBLE", "{entraId: {type: 'clientSecret', tenantId: 't', clientId: 'c'}}");
+
+    BsonParseException e = assertThrows(BsonParseException.class, () -> credentials(doc));
+    assertTrue(e.getMessage(), e.getMessage().contains("clientSecretFile"));
+  }
+
+  @Test
+  public void getCredentials_entraIdWorkloadIdentityWithoutTokenFile_throws() {
+    BsonDocument doc =
+        tagged(
+            "OPENAI_COMPATIBLE",
+            "{entraId: {type: 'workloadIdentity', tenantId: 't', clientId: 'c'}}");
+
+    BsonParseException e = assertThrows(BsonParseException.class, () -> credentials(doc));
+    assertTrue(e.getMessage(), e.getMessage().contains("federatedTokenFile"));
+  }
+
+  @Test
+  public void getCredentials_entraIdManagedIdentityWithTenantId_throws() {
+    BsonDocument doc =
+        tagged("OPENAI_COMPATIBLE", "{entraId: {type: 'managedIdentity', tenantId: 't'}}");
+
+    assertThrows(BsonParseException.class, () -> credentials(doc));
+  }
+
+  @Test
+  public void getCredentials_entraIdTenantIdWithPathCharacters_throws() {
+    BsonDocument doc =
+        tagged(
+            "OPENAI_COMPATIBLE",
+            "{entraId: {type: 'clientSecret', tenantId: 'evil/../x', clientId: 'c',"
+                + " clientSecretFile: '/s'}}");
+
+    BsonParseException e = assertThrows(BsonParseException.class, () -> credentials(doc));
+    assertTrue(e.getMessage(), e.getMessage().contains("tenantId"));
+  }
+
+  @Test
+  public void getCredentials_entraIdUnknownType_throws() {
+    BsonDocument doc = tagged("OPENAI_COMPATIBLE", "{entraId: {type: 'certificate'}}");
+
+    assertThrows(BsonParseException.class, () -> credentials(doc));
+  }
+
+  @Test
+  public void openAiCredentials_withEntraId_roundTripsSanitizesAndHashesUuid() throws Exception {
+    EntraIdCredentials entraId =
+        new EntraIdCredentials(
+            EntraIdCredentials.Type.CLIENT_SECRET,
+            Optional.of("tenant"),
+            Optional.of("app-id"),
+            Optional.of("/etc/mongot/entra-secret"),
+            Optional.empty(),
+            EntraIdCredentials.DEFAULT_SCOPE);
+    OpenAiEmbeddingCredentials creds =
+        new OpenAiEmbeddingCredentials(Optional.empty(), Optional.empty(), Optional.of(entraId));
+    BsonDocument encoded = creds.toBson();
+    encoded.put("_provider", new BsonString("OPENAI_COMPATIBLE"));
+
+    EmbeddingCredentials decoded = credentials(encoded);
+    OpenAiEmbeddingCredentials sanitized = (OpenAiEmbeddingCredentials) creds.copySanitized("xxx");
+    OpenAiEmbeddingCredentials otherClient =
+        new OpenAiEmbeddingCredentials(
+            Optional.empty(),
+            Optional.empty(),
+            Optional.of(
+                new EntraIdCredentials(
+                    EntraIdCredentials.Type.CLIENT_SECRET,
+                    Optional.of("tenant"),
+                    Optional.of("other-app"),
+                    Optional.of("/etc/mongot/entra-secret"),
+                    Optional.empty(),
+                    EntraIdCredentials.DEFAULT_SCOPE)));
+
+    assertEquals(creds, decoded);
+    assertEquals(creds.hashCode(), decoded.hashCode());
+    // entraId carries no secret, so sanitizing keeps it unchanged
+    assertEquals(creds.entraId, sanitized.entraId);
+    assertEquals(creds.getCredentialsUuID(), decoded.getCredentialsUuID());
+    assertNotEquals(creds.getCredentialsUuID(), otherClient.getCredentialsUuID());
   }
 
   @Test
@@ -145,6 +306,58 @@ public class EmbeddingConfigFactoryTest {
     for (String provider : new String[] {"AWS_BEDROCK", "COHERE"}) {
       assertThrows(IllegalStateException.class, () -> modelConfig(tagged(provider, "{}")));
     }
+  }
+
+  @Test
+  public void getModelConfig_openAiCompatibleWithInputTypes_mapsTiers() throws Exception {
+    OpenAiModelConfig config =
+        (OpenAiModelConfig)
+            modelConfig(
+                tagged(
+                    "OPENAI_COMPATIBLE",
+                    "{queryInputType: 'query', documentInputType: 'document'}"));
+
+    assertEquals(Optional.of("query"), config.inputTypeForTier(ServiceTier.QUERY));
+    assertEquals(Optional.of("document"), config.inputTypeForTier(ServiceTier.CHANGE_STREAM));
+    assertEquals(Optional.of("document"), config.inputTypeForTier(ServiceTier.COLLECTION_SCAN));
+  }
+
+  @Test
+  public void getModelConfig_openAiCompatibleWithoutInputTypes_returnsEmpty() throws Exception {
+    OpenAiModelConfig config =
+        (OpenAiModelConfig) modelConfig(tagged("OPENAI_COMPATIBLE", "{outputDimensions: 768}"));
+
+    assertEquals(Optional.empty(), config.inputTypeForTier(ServiceTier.QUERY));
+    assertEquals(Optional.empty(), config.inputTypeForTier(ServiceTier.COLLECTION_SCAN));
+  }
+
+  @Test
+  public void getModelConfig_openAiCompatibleBlankInputType_throws() {
+    assertThrows(
+        BsonParseException.class,
+        () -> modelConfig(tagged("OPENAI_COMPATIBLE", "{queryInputType: ' '}")));
+  }
+
+  @Test
+  public void openAiModelConfig_withInputTypes_bsonRoundTrip() throws Exception {
+    OpenAiModelConfig original =
+        new OpenAiModelConfig(
+            Optional.of(1024),
+            Optional.of(96),
+            Optional.of(120_000),
+            Optional.of(VectorAutoEmbedQuantization.FLOAT),
+            Optional.of(true),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.of("query"),
+            Optional.of("document"));
+    BsonDocument encoded = original.toBson();
+    encoded.put("_provider", new BsonString("OPENAI_COMPATIBLE"));
+
+    ModelConfig decoded = modelConfig(encoded);
+
+    assertEquals(original, decoded);
+    assertEquals(original.hashCode(), decoded.hashCode());
   }
 
   @Test
