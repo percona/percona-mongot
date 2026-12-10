@@ -7,6 +7,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -59,6 +60,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -80,6 +82,7 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.bson.BsonDocument;
 import org.junit.Test;
+import org.junit.function.ThrowingRunnable;
 import org.mockito.ArgumentCaptor;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
@@ -1386,44 +1389,85 @@ public class BedrockClientTest {
   }
 
   @Test
-  public void embed_defaultChain_picksUpRewrittenCredentialsFile() throws Exception {
+  public void embed_defaultChain_picksUpRewrittenCredentialsFile() throws Throwable {
     // the SDK rereads the credentials file on every lookup, so rotated keys need no restart
+    // Environment keys come before the profile in the chain and can't be cleared from Java. Bazel
+    // doesn't pass them to tests, but a run from an IDE may have them: skip rather than test them.
+    assumeTrue(
+        "AWS keys in the environment would be used instead of the test's file",
+        System.getenv("AWS_ACCESS_KEY_ID") == null
+            && System.getenv("AWS_WEB_IDENTITY_TOKEN_FILE") == null);
     Path file = Files.createTempFile("credentials", "");
-    String previous = System.getProperty("aws.sharedCredentialsFile");
-    System.setProperty("aws.sharedCredentialsFile", file.toString());
+    Path emptyConfig = Files.createTempFile("config", "");
+    // Keep the machine's own AWS setup out: system-property keys come before the profile in the
+    // chain, aws.profile could pick another profile, and ~/.aws/config could add one with SSO or
+    // credential_process. profileName also overrides AWS_PROFILE.
+    Map<String, Optional<String>> properties =
+        Map.of(
+            "aws.sharedCredentialsFile", Optional.of(file.toString()),
+            "aws.configFile", Optional.of(emptyConfig.toString()),
+            "aws.profile", Optional.of("default"),
+            "aws.accessKeyId", Optional.empty(),
+            "aws.secretAccessKey", Optional.empty(),
+            "aws.sessionToken", Optional.empty());
     try {
-      Files.writeString(
-          file, "[default]\naws_access_key_id = AKIAOLD\naws_secret_access_key = old-secret\n");
-      BedrockClient client =
-          newClient(
-              bedrockModel(
-                  defaultModelConfig(),
-                  BedrockEmbeddingCredentials.defaultChain(),
-                  Optional.empty()),
-              () -> DefaultCredentialsProvider.builder().build(),
-              BedrockClientTest::noDefaultRegion,
-              new SimpleMeterRegistry());
-      HttpClient http = httpClientReturning(ok());
-      BedrockClient.injectHttpClient(client, http);
+      withSystemProperties(
+          properties,
+          () -> {
+            Files.writeString(
+                file,
+                "[default]\naws_access_key_id = AKIAOLD\naws_secret_access_key = old-secret\n");
+            BedrockClient client =
+                newClient(
+                    bedrockModel(
+                        defaultModelConfig(),
+                        BedrockEmbeddingCredentials.defaultChain(),
+                        Optional.empty()),
+                    () -> DefaultCredentialsProvider.builder().profileName("default").build(),
+                    BedrockClientTest::noDefaultRegion,
+                    new SimpleMeterRegistry());
+            HttpClient http = httpClientReturning(ok());
+            BedrockClient.injectHttpClient(client, http);
 
-      client.embed(List.of("one"), context(DIMS));
-      Files.writeString(
-          file, "[default]\naws_access_key_id = AKIANEW\naws_secret_access_key = new-secret\n");
-      client.embed(List.of("two"), context(DIMS));
+            client.embed(List.of("one"), context(DIMS));
+            Files.writeString(
+                file,
+                "[default]\naws_access_key_id = AKIANEW\naws_secret_access_key = new-secret\n");
+            client.embed(List.of("two"), context(DIMS));
 
-      List<HttpRequest> requests = captureRequests(http, 2);
-      String first = header(requests.get(0), "Authorization");
-      assertTrue(first, first.contains("Credential=AKIAOLD/"));
-      String second = header(requests.get(1), "Authorization");
-      assertTrue(second, second.contains("Credential=AKIANEW/"));
-      assertSignatureValid(requests.get(1), "new-secret", "us-east-1");
+            List<HttpRequest> requests = captureRequests(http, 2);
+            String first = header(requests.get(0), "Authorization");
+            assertTrue(first, first.contains("Credential=AKIAOLD/"));
+            String second = header(requests.get(1), "Authorization");
+            assertTrue(second, second.contains("Credential=AKIANEW/"));
+            assertSignatureValid(requests.get(1), "new-secret", "us-east-1");
+          });
     } finally {
-      if (previous == null) {
-        System.clearProperty("aws.sharedCredentialsFile");
-      } else {
-        System.setProperty("aws.sharedCredentialsFile", previous);
-      }
       Files.delete(file);
+      Files.delete(emptyConfig);
+    }
+  }
+
+  /** Runs {@code body} with system properties set (or cleared, when empty), then restores them. */
+  private static void withSystemProperties(
+      Map<String, Optional<String>> properties, ThrowingRunnable body) throws Throwable {
+    Map<String, String> previous = new HashMap<>();
+    properties.keySet().forEach(name -> previous.put(name, System.getProperty(name)));
+    properties.forEach(
+        (name, value) ->
+            value.ifPresentOrElse(
+                text -> System.setProperty(name, text), () -> System.clearProperty(name)));
+    try {
+      body.run();
+    } finally {
+      previous.forEach(
+          (name, value) -> {
+            if (value == null) {
+              System.clearProperty(name);
+            } else {
+              System.setProperty(name, value);
+            }
+          });
     }
   }
 
