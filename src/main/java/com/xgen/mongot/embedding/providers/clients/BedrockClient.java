@@ -205,7 +205,9 @@ public class BedrockClient implements ClientInterface {
   /** Guarded by {@code synchronized(this)}. 0 means never. */
   private long lastConnectionFailureRenewalEpochMs;
 
-  // the default chains can hit instance metadata, so they are looked up once, on first use
+  // The default chains can hit instance metadata, so they are built on first use, not at startup.
+  // The region is then kept until restart; credentials are resolved every batch, through a
+  // provider that caches and refreshes them itself.
   private final LookupState regionLookup = new LookupState();
   private final LookupState credentialsLookup = new LookupState();
   @Nullable private volatile String cachedDefaultRegion;
