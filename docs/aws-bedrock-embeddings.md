@@ -144,7 +144,8 @@ a region that doesn't exist, so it goes by the name:
   which has no Bedrock host at all; the error message says so, but the index keeps waiting
   rather than failing.
 - Any other name, such as a typo (`eu-centrl-1`), a region newer than the SDK, or a China
-  or ISO region (their hosts aren't under `amazonaws.com`; use `providerEndpoint`): retried
+  or ISO region, or a European Sovereign Cloud region such as `eusc-de-east-1` (their hosts
+  may not be under `amazonaws.com`; use `providerEndpoint`): retried
   for 5 minutes, then the index fails with `Cannot resolve bedrock-runtime.… for Bedrock
   model …: check that region … exists`. If the host has answered since mongot started,
   the failure is treated as an outage instead. That memory doesn't survive a restart, so a

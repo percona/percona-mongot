@@ -36,8 +36,9 @@ public class BedrockApiSchema {
   public static final int TITAN_MAX_INPUT_CHARACTERS = 50_000;
   public static final int TITAN_MAX_INPUT_TOKENS = 8_192;
 
-  // us-east-1, us-gov-west-1, cn-north-1, ap-southeast-2, ...
-  private static final Pattern REGION_NAME = Pattern.compile("[a-z]{2}(-[a-z]+)+-[0-9]{1,2}");
+  // us-east-1, us-gov-west-1, cn-north-1, ap-southeast-2, eusc-de-east-1 (European Sovereign
+  // Cloud), ...
+  private static final Pattern REGION_NAME = Pattern.compile("[a-z]{2,4}(-[a-z]+)+-[0-9]{1,2}");
 
   /** Whether {@code region} looks like an AWS region name. It ends up in the endpoint host. */
   public static boolean isRegionName(String region) {

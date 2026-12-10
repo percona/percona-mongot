@@ -74,6 +74,16 @@ public class BedrockApiSchemaTest {
   }
 
   @Test
+  public void isRegionName_longerFirstPart_matches() {
+    assertTrue(BedrockApiSchema.isRegionName("eusc-de-east-1"));
+  }
+
+  @Test
+  public void isRegionName_firstPartOverFourLetters_doesNotMatch() {
+    assertFalse(BedrockApiSchema.isRegionName("evilx-de-east-1"));
+  }
+
+  @Test
   public void request_allFields() {
     BsonDocument body =
         BsonDocument.parse(
