@@ -353,6 +353,8 @@ public class BedrockClientTest {
     assertEquals(0.2f, floats(results.get(0))[1], 1e-6f);
     HttpRequest request = captureRequest(http);
     assertEquals("POST", request.method());
+    // without it the JDK client waits for headers forever, and a hung request keeps its permit
+    assertEquals(Optional.of(Duration.ofSeconds(60)), request.timeout());
     // ':' in the model id is escaped in the path
     assertEquals(
         US_EAST_1_INVOKE_URL,
