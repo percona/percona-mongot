@@ -785,6 +785,32 @@ public class BedrockClientTest {
             () -> client.embed(List.of("hello"), context(DIMS)));
 
     assertFalse(e.getMessage(), e.getMessage().contains("key-secret"));
+    assertTrue(e.getMessage(), e.getMessage().contains("credentials.apiKey"));
+    verify(http, never()).sendAsync(any(HttpRequest.class), anyBodyHandler());
+  }
+
+  @Test
+  public void embed_sessionTokenWithControlCharacter_namesStaticKeyFields() throws Exception {
+    BedrockClient client =
+        newClient(
+            bedrockModel(
+                new BedrockEmbeddingCredentials(
+                    Optional.of("AKIDEXAMPLE"),
+                    Optional.of("secret"),
+                    Optional.of("bad\ntoken-secret"),
+                    Optional.empty())));
+    HttpClient http = httpClientReturning(ok());
+    BedrockClient.injectHttpClient(client, http);
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertFalse(e.getMessage(), e.getMessage().contains("token-secret"));
+    assertTrue(
+        e.getMessage(),
+        e.getMessage().contains("credentials.accessKeyId or credentials.sessionToken"));
     verify(http, never()).sendAsync(any(HttpRequest.class), anyBodyHandler());
   }
 

@@ -327,6 +327,7 @@ bill) again. Under sustained throttling a smaller `batchSize` wastes less.
 | `numDimensions N for autoEmbed path … is not supported by model …` (`createSearchIndex`) | Use 256, 512 or 1024. |
 | `quantization … for autoEmbed path … is not supported by model …` (`createSearchIndex`) | Use `float`, or leave `quantization` out. |
 | `… produces 256, 512 or 1024 dimensions, but the index asks for N`, `… supports only float embeddings` | An index created before mongot checked these at creation. Recreate it. |
+| `Invalid Bedrock request for model …: … contains whitespace or control characters` | A key or token has a line break or other control character, often from copying it; the message names the field. Wrong but well-formed keys get a 403 instead. |
 | `Invalid Bedrock endpoint for model …` | `providerEndpoint` isn't a full `http(s)://` URL, or `modelId` contains characters that can't form one. |
 | `Got client error (HTTP 404 …)` | The request reached something that isn't Bedrock Runtime; check `providerEndpoint`. |
 | `Text is N characters, over the 50000-character limit …; not sent to Bedrock` | The text is too long; see [Long texts](#long-texts). That document gets no vector, the rest are unaffected. |

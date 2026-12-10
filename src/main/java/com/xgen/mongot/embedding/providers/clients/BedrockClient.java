@@ -329,8 +329,8 @@ public class BedrockClient implements ClientInterface {
             e, EmbeddingProviderTransientException.Reason.THREAD_INTERRUPTED);
       }
       // Sign only now: a request can wait for a permit longer than the ~5 minutes a SigV4
-      // signature is accepted. Bad credentials still fail on the first one, before anything is
-      // sent.
+      // signature is accepted. Malformed credentials (a control character in a key) still fail on
+      // the first one, before anything is sent; wrong but well-formed keys get a 403 from AWS.
       HttpRequest request;
       try {
         request = buildRequest(input, context.outputDimension(), config, target);
@@ -770,10 +770,25 @@ public class BedrockClient implements ClientInterface {
             .header("Authorization", "Bearer " + target.apiKey().orElseThrow());
       }
     } catch (IllegalArgumentException e) {
-      // the JDK's message can echo the offending header value (a key or token): don't attach it
+      // The JDK's message can echo the offending header value (a key or token), so neither it nor
+      // the exception is kept; the secret key and the body never go into a header, so it's one of
+      // these values.
+      LOG.debug(
+          "Bedrock request header rejected for model {}: {} at {}",
+          this.catalogModelName,
+          e.getClass().getName(),
+          e.getStackTrace().length > 0 ? e.getStackTrace()[0] : "unknown location");
+      String suspects =
+          target.credentials().isEmpty()
+              ? "credentials.apiKey"
+              : target.refreshableCredentials()
+                  ? "the access key id or session token from the AWS default credential chain"
+                  : "credentials.accessKeyId or credentials.sessionToken";
       throw new EmbeddingProviderNonTransientException(
-          "Invalid Bedrock request: check the configured credentials for stray whitespace or"
-              + " control characters");
+          String.format(
+              "Invalid Bedrock request for model %s: %s contains whitespace or control"
+                  + " characters that an HTTP header can't carry",
+              this.catalogModelName, suspects));
     }
     return builder.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
   }
