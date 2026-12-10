@@ -133,6 +133,7 @@ public class BedrockClient implements ClientInterface {
   // SigV4 timestamps, the lookup grace window and log rate limits; fixed or stepped in tests
   private final Clock clock;
   private final Semaphore inFlight = new Semaphore(MAX_IN_FLIGHT_REQUESTS);
+  private volatile Tags scopeTags;
 
   // texts over Titan's limits not yet in a log line, see reportTooLongTexts
   private final AtomicLong unreportedOverCharacters = new AtomicLong();
@@ -256,6 +257,7 @@ public class BedrockClient implements ClientInterface {
     this.httpClientCreatedEpochMs = System.currentTimeMillis();
     this.requestConfig =
         buildRequestConfig(this.catalogModelName, workloadParams, new LookupState());
+    this.scopeTags = scopeTags(workloadParams);
     LOG.debug(
         "Initialized Bedrock client: model={}, modelId={}, region={}, tier={}, auth={}",
         this.catalogModelName,
@@ -495,8 +497,10 @@ public class BedrockClient implements ClientInterface {
   }
 
   /**
-   * Same counter and tags as the other providers' {@code embeddingProviderErrors}: one per failed
-   * {@link #embed} call that will be retried.
+   * Same counter and tag keys as Voyage's {@code embeddingProviderErrors}, the only other provider
+   * that records it: one per failed {@link #embed} call that will be retried. Prometheus drops a
+   * meter whose tag keys differ from those already registered under its name, so with both
+   * providers in one process one of them would go missing.
    */
   private void recordProviderError(EmbeddingProviderTransientException e, boolean rebatchAttempt) {
     Optional<Integer> httpStatusCode =
@@ -509,19 +513,21 @@ public class BedrockClient implements ClientInterface {
         .counter(
             "embeddingProviderErrors",
             Tags.of(
-                "exceptionType",
-                "EmbeddingProviderTransientException",
-                "reason",
-                e.getReason().name().toLowerCase(Locale.ROOT),
-                "errorCode",
-                httpStatusCode.map(Object::toString).orElse("none"),
-                "rebatchAttempt",
-                String.valueOf(rebatchAttempt)))
+                    "exceptionType",
+                    "EmbeddingProviderTransientException",
+                    "reason",
+                    e.getReason().name().toLowerCase(Locale.ROOT),
+                    "errorCode",
+                    httpStatusCode.map(Object::toString).orElse("none"),
+                    "rebatchAttempt",
+                    String.valueOf(rebatchAttempt))
+                .and(this.scopeTags))
         .increment();
   }
 
   @Override
   public void updateConfig(EmbeddingModelConfig.ConsolidatedWorkloadParams workloadParams) {
+    this.scopeTags = scopeTags(workloadParams);
     RequestConfig previous = this.requestConfig;
     RequestConfig updated =
         buildRequestConfig(this.catalogModelName, workloadParams, previous.regionalHostLookup());
@@ -530,6 +536,15 @@ public class BedrockClient implements ClientInterface {
         previous.region().equals(updated.region()) && previous.endpoint().equals(updated.endpoint())
             ? updated
             : updated.withNewHostLookup();
+  }
+
+  /** The inference-scope tags Voyage puts on its provider metrics, from the same config. */
+  private static Tags scopeTags(EmbeddingModelConfig.ConsolidatedWorkloadParams workloadParams) {
+    return Tags.of(
+        "inferenceCloud",
+        workloadParams.inferenceScope().cloud(),
+        "inferenceGeography",
+        workloadParams.inferenceScope().geography());
   }
 
   @VisibleForTesting

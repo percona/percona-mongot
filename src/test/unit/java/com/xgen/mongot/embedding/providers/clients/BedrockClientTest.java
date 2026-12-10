@@ -36,6 +36,7 @@ import com.xgen.mongot.util.bson.FloatVector;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.Meter;
+import io.micrometer.core.instrument.Tag;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
@@ -1569,6 +1570,31 @@ public class BedrockClientTest {
       assertEquals("EmbeddingProviderTransientException", id.getTag("exceptionType"));
       assertEquals("false", id.getTag("rebatchAttempt"));
     }
+  }
+
+  @Test
+  public void embed_retryableFailure_providerErrorHasVoyageTagKeys() throws Exception {
+    // Prometheus drops a meter whose tag keys differ from those already registered under its
+    // name, so with Voyage in the same process one provider's errors would go missing
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    BedrockClient client = meteredClientReturning(response(503, "{}", ""), registry);
+
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+
+    Meter.Id id = counters(registry, "embeddingProviderErrors").get(0).getId();
+    assertEquals(
+        List.of(
+            "errorCode",
+            "exceptionType",
+            "inferenceCloud",
+            "inferenceGeography",
+            "reason",
+            "rebatchAttempt"),
+        id.getTags().stream().map(Tag::getKey).toList());
+    assertEquals("UNKNOWN", id.getTag("inferenceCloud"));
+    assertEquals("UNKNOWN", id.getTag("inferenceGeography"));
   }
 
   @Test
