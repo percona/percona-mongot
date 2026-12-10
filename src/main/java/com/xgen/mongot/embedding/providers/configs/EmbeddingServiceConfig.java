@@ -622,12 +622,17 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
     int getOutputDimensions();
 
     /**
-     * Configured output dimension, if any. Unlike {@link #getOutputDimensions()} it has no default,
-     * so callers can tell when the model declares none and fail instead of guessing a size.
+     * Output dimension an index on this model gets when it sets no {@code numDimensions}, if the
+     * model has one: the configured value, or a default the provider itself fixes (Bedrock's Titan
+     * default). Unlike {@link #getOutputDimensions()} it never falls back to a generic size, so
+     * callers can tell when there is none and fail instead of guessing.
      */
     Optional<Integer> getConfiguredOutputDimensions();
 
-    /** The configured provider-side quantization, if any. */
+    /**
+     * Provider-side quantization an index on this model gets by default, if any: the configured
+     * one, or the only one the provider supports (Bedrock: float).
+     */
     Optional<VectorAutoEmbedQuantization> getConfiguredQuantization();
 
     /**
