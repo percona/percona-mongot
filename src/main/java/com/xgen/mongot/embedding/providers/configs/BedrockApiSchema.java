@@ -124,8 +124,7 @@ public class BedrockApiSchema {
     for (int i = 0; i < values.size(); i++) {
       BsonValue value = values.get(i);
       if (!value.isNumber()) {
-        throw new MalformedResponseException(
-            "Embedding response has a non-numeric value at " + i);
+        throw new MalformedResponseException("Embedding response has a non-numeric value at " + i);
       }
       floats[i] = (float) value.asNumber().doubleValue();
     }

@@ -1378,9 +1378,7 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
               parser.getField(HuggingFaceModelConfig.Fields.NORMALIZE).unwrap());
       if (config.outputDimensions.isPresent()
           && !BedrockApiSchema.TITAN_DIMENSIONS.contains(config.outputDimensions.get())) {
-        return parser
-            .getContext()
-            .handleSemanticError("outputDimensions must be 256, 512 or 1024");
+        return parser.getContext().handleSemanticError("outputDimensions must be 256, 512 or 1024");
       }
       // it becomes the default of every index on this model, and the client only does float
       if (config.quantization.isPresent()

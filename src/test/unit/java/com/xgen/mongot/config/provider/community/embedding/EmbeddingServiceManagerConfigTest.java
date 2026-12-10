@@ -790,7 +790,6 @@ public class EmbeddingServiceManagerConfigTest {
     assertEquals(Optional.of("test-secret"), creds.secretAccessKey);
     assertTrue(creds.hasStaticKeys());
     assertFalse(creds.hasApiKey());
-
   }
 
   @Test

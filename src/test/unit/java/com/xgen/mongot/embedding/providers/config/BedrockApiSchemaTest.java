@@ -66,7 +66,12 @@ public class BedrockApiSchemaTest {
     }
     for (String region :
         new String[] {
-          "", "us-east", "US-EAST-1", "us-east-1.evil.com", "evil.com/x", "us-east-1 ",
+          "",
+          "us-east",
+          "US-EAST-1",
+          "us-east-1.evil.com",
+          "evil.com/x",
+          "us-east-1 ",
           "us-east-123"
         }) {
       assertFalse(region, BedrockApiSchema.isRegionName(region));
@@ -87,17 +92,14 @@ public class BedrockApiSchemaTest {
   public void request_allFields() {
     BsonDocument body =
         BsonDocument.parse(
-            new TitanEmbedRequest("hello", Optional.of(512), Optional.of(false))
-                .toBson()
-                .toJson());
+            new TitanEmbedRequest("hello", Optional.of(512), Optional.of(false)).toBson().toJson());
     assertEquals(
         BsonDocument.parse("{inputText: 'hello', dimensions: 512, normalize: false}"), body);
   }
 
   @Test
   public void request_optionalFieldsOmittedWhenUnset() {
-    BsonDocument body =
-        new TitanEmbedRequest("hello", Optional.empty(), Optional.empty()).toBson();
+    BsonDocument body = new TitanEmbedRequest("hello", Optional.empty(), Optional.empty()).toBson();
     assertEquals(BsonDocument.parse("{inputText: 'hello'}"), body);
   }
 
@@ -143,9 +145,7 @@ public class BedrockApiSchemaTest {
           "{\"embedding\": [0.1, \"x\"]}"
         }) {
       assertThrows(
-          body,
-          MalformedResponseException.class,
-          () -> BedrockApiSchema.decodeTitanResponse(body));
+          body, MalformedResponseException.class, () -> BedrockApiSchema.decodeTitanResponse(body));
     }
   }
 

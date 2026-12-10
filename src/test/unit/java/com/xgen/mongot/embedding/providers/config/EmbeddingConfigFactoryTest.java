@@ -119,8 +119,7 @@ public class EmbeddingConfigFactoryTest {
           "{sessionToken: 'token'}",
           "{apiKey: 'bedrock-key', accessKeyId: 'AKID', secretAccessKey: 'secret'}"
         }) {
-      assertThrows(
-          json, BsonParseException.class, () -> credentials(tagged("AWS_BEDROCK", json)));
+      assertThrows(json, BsonParseException.class, () -> credentials(tagged("AWS_BEDROCK", json)));
     }
   }
 
@@ -128,8 +127,7 @@ public class EmbeddingConfigFactoryTest {
   public void getCredentials_bedrockBlankApiKey_throwsInsteadOfUsingDefaultChain() {
     BsonParseException e =
         assertThrows(
-            BsonParseException.class,
-            () -> credentials(tagged("AWS_BEDROCK", "{apiKey: ''}")));
+            BsonParseException.class, () -> credentials(tagged("AWS_BEDROCK", "{apiKey: ''}")));
 
     assertThat(e).hasMessageThat().contains("apiKey is blank");
   }
@@ -139,8 +137,7 @@ public class EmbeddingConfigFactoryTest {
     BsonParseException e =
         assertThrows(
             BsonParseException.class,
-            () ->
-                credentials(tagged("AWS_BEDROCK", "{accessKeyId: '', secretAccessKey: ' '}")));
+            () -> credentials(tagged("AWS_BEDROCK", "{accessKeyId: '', secretAccessKey: ' '}")));
 
     assertThat(e).hasMessageThat().contains("accessKeyId is blank");
   }

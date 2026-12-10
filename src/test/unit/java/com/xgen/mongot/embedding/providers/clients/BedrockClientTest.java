@@ -336,8 +336,7 @@ public class BedrockClientTest {
 
   private static List<HttpRequest> captureRequests(HttpClient httpClient, int count) {
     ArgumentCaptor<HttpRequest> captor = ArgumentCaptor.forClass(HttpRequest.class);
-    verify(httpClient, times(count))
-        .sendAsync(captor.capture(), anyBodyHandler());
+    verify(httpClient, times(count)).sendAsync(captor.capture(), anyBodyHandler());
     return captor.getAllValues();
   }
 
@@ -393,9 +392,7 @@ public class BedrockClientTest {
     // without it the JDK client waits for headers forever, and a hung request keeps its permit
     assertEquals(Optional.of(Duration.ofSeconds(60)), request.timeout());
     // ':' in the model id is escaped in the path
-    assertEquals(
-        US_EAST_1_INVOKE_URL,
-        request.uri().toString());
+    assertEquals(US_EAST_1_INVOKE_URL, request.uri().toString());
     assertEquals("application/json", header(request, "Content-Type"));
     assertEquals("application/json", header(request, "Accept"));
     assertEquals("20261112T101530Z", header(request, "X-Amz-Date"));
@@ -447,9 +444,7 @@ public class BedrockClientTest {
     assertEquals("Bearer " + API_KEY, header(request, "Authorization"));
     assertTrue(request.headers().firstValue("X-Amz-Date").isEmpty());
     assertEquals("application/json", header(request, "Content-Type"));
-    assertEquals(
-        US_EAST_1_INVOKE_URL,
-        request.uri().toString());
+    assertEquals(US_EAST_1_INVOKE_URL, request.uri().toString());
   }
 
   @Test
@@ -633,8 +628,7 @@ public class BedrockClientTest {
   }
 
   @Test
-  public void embed_credentialLookupFailingAfterSuccess_saysOutageAndKeepsCause()
-      throws Exception {
+  public void embed_credentialLookupFailingAfterSuccess_saysOutageAndKeepsCause() throws Exception {
     AtomicBoolean reachable = new AtomicBoolean(true);
     IllegalStateException outage = new IllegalStateException("instance metadata not reachable");
     EmbeddingModelConfig model =
@@ -849,8 +843,7 @@ public class BedrockClientTest {
         EmbeddingProviderNonTransientException.class,
         () -> client.embed(List.of("hello"), context(DIMS)));
 
-    assertEquals(
-        BedrockClient.MAX_IN_FLIGHT_REQUESTS, client.availableInFlightPermitsForTesting());
+    assertEquals(BedrockClient.MAX_IN_FLIGHT_REQUESTS, client.availableInFlightPermitsForTesting());
   }
 
   @Test
@@ -925,8 +918,7 @@ public class BedrockClientTest {
     assertThrows(
         IllegalArgumentException.class,
         () ->
-            BedrockClient.invokeUri(
-                Optional.of("https://user:pass@proxy.example.com/"), "x", "m"));
+            BedrockClient.invokeUri(Optional.of("https://user:pass@proxy.example.com/"), "x", "m"));
   }
 
   @Test
@@ -1077,9 +1069,7 @@ public class BedrockClientTest {
         httpClient(
             text ->
                 CompletableFuture.completedFuture(
-                    text.equals("throttled")
-                        ? response(429, "{}", "ThrottlingException")
-                        : ok())));
+                    text.equals("throttled") ? response(429, "{}", "ThrottlingException") : ok())));
 
     assertThrows(
         EmbeddingProviderRateLimitException.class,
@@ -1359,8 +1349,7 @@ public class BedrockClientTest {
 
   @Test
   public void embed_quotaErrorsAsHttp400_areTransientRateLimits() throws Exception {
-    for (String errorType :
-        new String[] {"ServiceQuotaExceededException", "ThrottlingException"}) {
+    for (String errorType : new String[] {"ServiceQuotaExceededException", "ThrottlingException"}) {
       BedrockClient client =
           clientReturning(response(400, "{\"message\":\"slow down\"}", errorType));
 
@@ -1371,9 +1360,7 @@ public class BedrockClientTest {
               () -> client.embed(List.of("hello"), context(DIMS)));
 
       assertEquals(
-          errorType,
-          EmbeddingProviderTransientException.Reason.RATE_LIMIT_EXCEEDED,
-          e.getReason());
+          errorType, EmbeddingProviderTransientException.Reason.RATE_LIMIT_EXCEEDED, e.getReason());
     }
   }
 
@@ -1396,8 +1383,7 @@ public class BedrockClientTest {
   @Test
   public void embed_http403_nonTransientWithIamHint() throws Exception {
     BedrockClient client =
-        clientReturning(
-            response(403, "{\"message\":\"not authorized\"}", "AccessDeniedException"));
+        clientReturning(response(403, "{\"message\":\"not authorized\"}", "AccessDeniedException"));
 
     EmbeddingProviderNonTransientException e =
         assertThrows(
@@ -1747,9 +1733,7 @@ public class BedrockClientTest {
     HttpResponse<String> answer = mock(HttpResponse.class);
     doReturn(200).when(answer).statusCode();
     doReturn("<html>proxy</html>").when(answer).body();
-    doReturn(
-            HttpHeaders.of(
-                Map.of("Content-Type", List.of(SECRET_KEY)), (name, value) -> true))
+    doReturn(HttpHeaders.of(Map.of("Content-Type", List.of(SECRET_KEY)), (name, value) -> true))
         .when(answer)
         .headers();
     BedrockClient.injectHttpClient(client, httpClientReturning(answer));
@@ -1794,8 +1778,7 @@ public class BedrockClientTest {
             text ->
                 switch (text) {
                   case "throttled" ->
-                      CompletableFuture.completedFuture(
-                          response(429, "{}", "ThrottlingException"));
+                      CompletableFuture.completedFuture(response(429, "{}", "ThrottlingException"));
                   case "denied" ->
                       CompletableFuture.completedFuture(
                           response(403, "{}", "AccessDeniedException"));
@@ -1848,7 +1831,9 @@ public class BedrockClientTest {
         clientReturning(
             response(
                 403,
-                "{\"message\":\"User: " + arn + " is not authorized to perform:"
+                "{\"message\":\"User: "
+                    + arn
+                    + " is not authorized to perform:"
                     + " bedrock:InvokeModel\"}",
                 "AccessDeniedException:http://internal.amazon.com/coral/"));
 
@@ -1874,8 +1859,7 @@ public class BedrockClientTest {
             text ->
                 CompletableFuture.completedFuture(
                     text.equals("denied")
-                        ? response(
-                            403, "{\"message\":\"not authorized\"}", "AccessDeniedException")
+                        ? response(403, "{\"message\":\"not authorized\"}", "AccessDeniedException")
                         : response(503, "{\"message\":\"unavailable\"}", ""))));
 
     assertThrows(
@@ -1954,8 +1938,7 @@ public class BedrockClientTest {
   public void redact_secretHoldingBackslashSequence_isRedactedAsGiven() {
     // a plain-text answer quoting such a secret verbatim; decoding first would turn it into
     // "abc/def" and the match would be lost
-    assertEquals(
-        "key=<REDACTED>", BedrockClient.redact("key=abc\\/def", List.of("abc\\/def")));
+    assertEquals("key=<REDACTED>", BedrockClient.redact("key=abc\\/def", List.of("abc\\/def")));
   }
 
   @Test
@@ -2571,8 +2554,7 @@ public class BedrockClientTest {
             this.received.add(
                 new Received(
                     exchange.getRequestURI().getRawPath(), exchange.getRequestHeaders(), body));
-            Answer reply =
-                answer.apply(BsonDocument.parse(body).getString("inputText").getValue());
+            Answer reply = answer.apply(BsonDocument.parse(body).getString("inputText").getValue());
             if (!reply.errorType().isEmpty()) {
               exchange.getResponseHeaders().add("x-amzn-ErrorType", reply.errorType());
             }
@@ -2707,11 +2689,7 @@ public class BedrockClientTest {
 
   /** Same check on the headers, path and body as some server received them. */
   private static void assertSignatureValid(
-      Function<String, String> header,
-      String rawPath,
-      String body,
-      String secretKey,
-      String region)
+      Function<String, String> header, String rawPath, String body, String secretKey, String region)
       throws Exception {
     Matcher matcher = AUTHORIZATION.matcher(header.apply("Authorization"));
     assertTrue(header.apply("Authorization"), matcher.matches());

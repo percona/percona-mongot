@@ -389,8 +389,7 @@ public class BedrockClient implements ClientInterface {
         continue;
       }
       try {
-        Embedded embedded =
-            toResult(await(sent.get(), pending, target), context, target, secrets);
+        Embedded embedded = toResult(await(sent.get(), pending, target), context, target, secrets);
         results.add(embedded.result());
         inputTokens += embedded.inputTokens();
       } catch (EmbeddingProviderNonTransientException e) {
@@ -754,8 +753,7 @@ public class BedrockClient implements ClientInterface {
       return new EmbeddingProviderTransientException(message, reason);
     }
     Instant now = this.clock.instant();
-    Instant since =
-        lookup.failingSince.updateAndGet(previous -> previous == null ? now : previous);
+    Instant since = lookup.failingSince.updateAndGet(previous -> previous == null ? now : previous);
     if (Duration.between(since, now).compareTo(DEFAULT_CHAIN_GRACE) < 0) {
       return new EmbeddingProviderTransientException(message, reason);
     }
@@ -1037,10 +1035,7 @@ public class BedrockClient implements ClientInterface {
               String.format(
                   "Bedrock answer for model %s is not a Titan embedding response (HTTP %d,"
                       + " Content-Type %s): %s; check providerEndpoint",
-                  this.catalogModelName,
-                  statusCode,
-                  mediaType(response, secrets),
-                  e.getMessage()),
+                  this.catalogModelName, statusCode, mediaType(response, secrets), e.getMessage()),
               EmbeddingProviderTransientException.Reason.RESPONSE_PARSE_ERROR),
           e);
     }
@@ -1105,9 +1100,7 @@ public class BedrockClient implements ClientInterface {
     }
     boolean unknownModel = statusCode == 400 && rejectsModelId(response.body());
     Optional<TooLong> tooLong =
-        statusCode == 400 && !unknownModel
-            ? rejectedInputSize(response.body())
-            : Optional.empty();
+        statusCode == 400 && !unknownModel ? rejectedInputSize(response.body()) : Optional.empty();
     // A too-long text is summarized by reportTooLongTexts. A 400 that fails the index must not wait
     // behind a per-text one with the same status and error type, so 400s are logged by outcome.
     if (tooLong.isEmpty()) {
@@ -1228,8 +1221,8 @@ public class BedrockClient implements ClientInterface {
    * Strip credentials from provider text. A signature-mismatch response quotes the canonical
    * request, session token included. The text is JSON, which may escape characters a secret
    * contains (a session token's '/', '+' or '='), so the secrets are matched in the text as given
-   * and again after its JSON escapes are decoded; the first pass catches a secret that itself
-   * holds a backslash sequence, which decoding would change.
+   * and again after its JSON escapes are decoded; the first pass catches a secret that itself holds
+   * a backslash sequence, which decoding would change.
    */
   @VisibleForTesting
   static String redact(String message, List<String> secrets) {
@@ -1247,9 +1240,9 @@ public class BedrockClient implements ClientInterface {
   }
 
   /**
-   * Decodes the JSON escapes of a slash, a quote, a backslash, and of printable characters given
-   * as a hex code. Escaped control characters, such as a newline, stay escaped so the text remains
-   * one log line.
+   * Decodes the JSON escapes of a slash, a quote, a backslash, and of printable characters given as
+   * a hex code. Escaped control characters, such as a newline, stay escaped so the text remains one
+   * log line.
    */
   private static String decodeJsonEscapes(String text) {
     return JSON_ESCAPE
