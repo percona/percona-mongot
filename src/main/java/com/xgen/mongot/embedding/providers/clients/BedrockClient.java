@@ -92,8 +92,9 @@ public class BedrockClient implements ClientInterface {
   /** SigV4 service name; {@code bedrock-runtime} is only the endpoint prefix. */
   private static final String SIGNING_NAME = "bedrock";
 
-  // how long a lookup that never worked is retried before the index fails; long enough for IMDS or
-  // a container credentials endpoint to come up after start
+  // How long a lookup that never worked is retried before the index fails, counted from its first
+  // failure: the default-chain region and credentials, and the regional host name of a region the
+  // SDK doesn't know. Long enough for IMDS or a container credentials endpoint to come up.
   @VisibleForTesting static final Duration DEFAULT_CHAIN_GRACE = Duration.ofMinutes(5);
 
   /**
@@ -129,7 +130,7 @@ public class BedrockClient implements ClientInterface {
   private final DistributionSummary inputTokenDistribution;
   private final Supplier<AwsCredentialsProvider> defaultCredentialsProvider;
   private final Supplier<String> defaultRegion;
-  // SigV4 timestamps and the default-chain grace window; fixed or stepped in tests
+  // SigV4 timestamps, the lookup grace window and log rate limits; fixed or stepped in tests
   private final Clock clock;
   private final Semaphore inFlight = new Semaphore(MAX_IN_FLIGHT_REQUESTS);
 
