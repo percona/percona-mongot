@@ -1203,6 +1203,11 @@ public class BedrockClient implements ClientInterface {
   }
 
   @VisibleForTesting
+  int availableInFlightPermitsForTesting() {
+    return this.inFlight.availablePermits();
+  }
+
+  @VisibleForTesting
   HttpClient httpClientForTesting() {
     return this.httpClient;
   }

@@ -792,6 +792,21 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_requestFailsToBuild_givesPermitBack() throws Exception {
+    // a leaked permit per attempt would block every embed on this model after 64 retries, and
+    // updateConfig keeps the same client, so fixing the key would not help
+    BedrockClient client = newClient(bedrockModel(apiKey("bad\nkey")));
+    BedrockClient.injectHttpClient(client, httpClientReturning(ok()));
+
+    assertThrows(
+        EmbeddingProviderNonTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertEquals(
+        BedrockClient.MAX_IN_FLIGHT_REQUESTS, client.availableInFlightPermitsForTesting());
+  }
+
+  @Test
   public void embed_sessionTokenWithControlCharacter_namesStaticKeyFields() throws Exception {
     BedrockClient client =
         newClient(
