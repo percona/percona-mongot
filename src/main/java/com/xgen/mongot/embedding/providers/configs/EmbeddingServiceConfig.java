@@ -49,12 +49,28 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
   }
 
   public static EmbeddingServiceConfig fromBson(DocumentParser parser) throws BsonParseException {
-    return new EmbeddingServiceConfig(
-        parser.getField(Fields.EMBEDDING_PROVIDER).unwrap(),
-        parser.getField(Fields.MODEL_NAME).unwrap(),
-        parser.getField(Fields.RPS_PER_PROVIDER).unwrap(),
-        parser.getField(Fields.EMBEDDING_CONFIG).unwrap(),
-        Set.copyOf(parser.getField(Fields.COMPATIBLE_MODELS).unwrap()));
+    EmbeddingServiceConfig config =
+        new EmbeddingServiceConfig(
+            parser.getField(Fields.EMBEDDING_PROVIDER).unwrap(),
+            parser.getField(Fields.MODEL_NAME).unwrap(),
+            parser.getField(Fields.RPS_PER_PROVIDER).unwrap(),
+            parser.getField(Fields.EMBEDDING_CONFIG).unwrap(),
+            Set.copyOf(parser.getField(Fields.COMPATIBLE_MODELS).unwrap()));
+    // Bedrock's modelId defaults to modelName, so a name that is another model's id would be
+    // invoked on every tier that leaves modelId out
+    if (config.embeddingProvider == EmbeddingProvider.AWS_BEDROCK
+        && BedrockApiSchema.namesOtherModel(config.modelName.trim())
+        && BedrockModelConfig.someTierDefaultsModelId(config.embeddingConfig)) {
+      return parser
+          .getContext()
+          .handleSemanticError(
+              "modelName "
+                  + config.modelName
+                  + " is used as the Bedrock model id because modelId is not set, and only"
+                  + " Amazon Titan Text Embeddings V2 (amazon.titan-embed-text-v2:0) is"
+                  + " supported: set modelId");
+    }
+    return config;
   }
 
   public final EmbeddingProvider embeddingProvider;
@@ -1249,6 +1265,36 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
     /** Bedrock model id to invoke, falling back to the (lowercased) catalog model name. */
     public String modelIdOrDefault(String catalogModelName) {
       return this.modelId.map(String::trim).filter(id -> !id.isEmpty()).orElse(catalogModelName);
+    }
+
+    /** Configured model id, if a non-blank one is set. */
+    public Optional<String> configuredModelId() {
+      return this.modelId.map(String::trim).filter(id -> !id.isEmpty());
+    }
+
+    /**
+     * Whether a workload tier of {@code config} ends up with no model id, so the client sends the
+     * catalog model name instead (see {@link #modelIdOrDefault}).
+     */
+    static boolean someTierDefaultsModelId(EmbeddingConfig config) {
+      Optional<String> base =
+          config.getModelConfigBase() instanceof BedrockModelConfig bedrock
+              ? bedrock.configuredModelId()
+              : Optional.empty();
+      return Stream.of(
+              config.getQueryParams(),
+              config.getChangeStreamParams(),
+              config.getCollectionScanParams())
+          .map(
+              params ->
+                  params
+                      .flatMap(workload -> workload.modelConfigOverride)
+                      .flatMap(
+                          override ->
+                              override instanceof BedrockModelConfig bedrock
+                                  ? bedrock.configuredModelId()
+                                  : Optional.empty()))
+          .anyMatch(override -> override.or(() -> base).isEmpty());
     }
 
     /** Configured region, if a non-blank one is set. */

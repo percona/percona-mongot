@@ -189,7 +189,7 @@ the catalog.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `modelName` | yes | The name `autoEmbed` index definitions reference (and the `canonicalModel` metrics tag). mongot lowercases it. |
-| `modelConfig.modelId` | no | Bedrock model id (`amazon.titan-embed-text-v2:0`) or its ARN. Defaults to `modelName`, which Bedrock does not know as an id, so set it. An id that names another Bedrock model (`amazon.titan-embed-text-v1`, `cohere.embed-…`, `amazon.nova-…`) is rejected when the catalog is loaded. |
+| `modelConfig.modelId` | no | Bedrock model id (`amazon.titan-embed-text-v2:0`) or its ARN. Defaults to `modelName`, which Bedrock does not know as an id, so set it. An id that names another Bedrock model (`amazon.titan-embed-text-v1`, `cohere.embed-…`, `amazon.nova-…`) is rejected when the catalog is loaded, and so is a `modelName` that names one when a workload has no `modelId` to use instead. |
 | `modelConfig.region` | no | AWS region name of the endpoint, e.g. `us-east-1`. Defaults to the AWS default region chain (see [Region](#region)). |
 | `modelConfig.outputDimensions` | no | Must be 256, 512 or 1024; any other value is rejected when the catalog is loaded. Defaults to 1024, Titan's own default. Only the default for an index that doesn't set `numDimensions`; an index that sets it gets that size. |
 | `modelConfig.batchSize` | no | Titan embeds one text per call, so mongot sends a batch as this many **concurrent** requests (default 8). Must be positive. Raise it for faster initial syncs if your Bedrock quota allows; lower it if you see throttling. |

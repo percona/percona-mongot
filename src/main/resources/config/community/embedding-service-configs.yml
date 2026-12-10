@@ -228,7 +228,8 @@ configs:
   #
   # - modelId is the Bedrock model id (amazon.titan-embed-text-v2:0) or its ARN;
   #   other Bedrock models are rejected when the catalog loads. modelName is the
-  #   name used in index definitions; modelId defaults to it.
+  #   name used in index definitions; modelId defaults to it, so a modelName that
+  #   names another Bedrock model is rejected too when modelId is left out.
   # - region (an AWS region name such as us-east-1) picks the endpoint and the
   #   SigV4 signing scope. When omitted it is taken from AWS_REGION,
   #   ~/.aws/config or instance metadata.
