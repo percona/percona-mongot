@@ -593,6 +593,63 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_credentialLookupFailingAfterSuccess_saysOutageAndKeepsCause()
+      throws Exception {
+    AtomicBoolean reachable = new AtomicBoolean(true);
+    IllegalStateException outage = new IllegalStateException("instance metadata not reachable");
+    EmbeddingModelConfig model =
+        bedrockModel(
+            defaultModelConfig(), BedrockEmbeddingCredentials.defaultChain(), Optional.empty());
+    AwsCredentialsProvider flaky =
+        () -> {
+          if (!reachable.get()) {
+            throw outage;
+          }
+          return AwsBasicCredentials.create("AKIDLATER", "later-secret");
+        };
+    BedrockClient client =
+        newClient(
+            model, () -> flaky, BedrockClientTest::noDefaultRegion, new SimpleMeterRegistry());
+    BedrockClient.injectHttpClient(client, httpClientReturning(ok()));
+    client.embed(List.of("hello"), context(DIMS));
+    reachable.set(false);
+
+    EmbeddingProviderTransientException e =
+        assertThrows(
+            EmbeddingProviderTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("failed after it had worked"));
+    assertFalse(e.getMessage(), e.getMessage().contains("credentials.accessKeyId"));
+    assertSame(outage, e.getCause());
+  }
+
+  @Test
+  public void embed_noDefaultRegion_keepsCause() throws Exception {
+    IllegalStateException missing = new IllegalStateException("Unable to load region");
+    EmbeddingModelConfig model =
+        bedrockModel(
+            modelConfig(Optional.of(MODEL_ID), Optional.empty(), Optional.empty()),
+            staticKeys(),
+            Optional.empty());
+    BedrockClient client =
+        newClient(
+            model,
+            BedrockClientTest::noDefaultCredentials,
+            () -> {
+              throw missing;
+            },
+            new SimpleMeterRegistry());
+
+    EmbeddingProviderTransientException e =
+        assertThrows(
+            EmbeddingProviderTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertSame(missing, e.getCause());
+  }
+
+  @Test
   public void embed_failedCredentialLookup_isRetriedNextTime() throws Exception {
     AtomicInteger lookups = new AtomicInteger();
     EmbeddingModelConfig model =

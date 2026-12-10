@@ -658,13 +658,17 @@ public class BedrockClient implements ClientInterface {
       this.regionLookup.succeeded();
       return region;
     } catch (RuntimeException e) {
-      // the SDK throws SdkClientException when no provider in the chain has a region
-      throw lookupFailure(
-          this.regionLookup,
-          String.format(
-              "No AWS region configured for Bedrock model %s: set modelConfig.region in the"
-                  + " embedding model catalog, or AWS_REGION in mongot's environment. Cause: %s",
-              this.catalogModelName, e.getMessage()));
+      // the SDK throws SdkClientException when no provider in the chain has a region; once one
+      // is found it is cached, so this only runs until the first success
+      throw withCause(
+          lookupFailure(
+              this.regionLookup,
+              String.format(
+                  "No AWS region configured for Bedrock model %s: set modelConfig.region in the"
+                      + " embedding model catalog, or AWS_REGION in mongot's environment. Cause:"
+                      + " %s",
+                  this.catalogModelName, e.getMessage())),
+          e);
     }
   }
 
@@ -718,16 +722,30 @@ public class BedrockClient implements ClientInterface {
       this.credentialsLookup.succeeded();
       return credentials;
     } catch (RuntimeException e) {
-      // the SDK throws SdkClientException listing why each provider in the chain came up empty
-      throw lookupFailure(
-          this.credentialsLookup,
-          String.format(
-              "No AWS credentials found for Bedrock model %s: set credentials.accessKeyId and"
-                  + " credentials.secretAccessKey (or credentials.apiKey) in the embedding model"
-                  + " catalog, or give mongot an IAM role / AWS_ACCESS_KEY_ID and"
-                  + " AWS_SECRET_ACCESS_KEY in its environment. Cause: %s",
-              this.catalogModelName, e.getMessage()));
+      // the SDK throws SdkClientException listing why each provider in the chain came up empty;
+      // after a success, the provider that worked failed to refresh: an outage, not missing config
+      String message =
+          this.credentialsLookup.succeededOnce
+              ? String.format(
+                  "AWS credential lookup for Bedrock model %s failed after it had worked (e.g."
+                      + " instance metadata or the container credentials endpoint is"
+                      + " unavailable); retrying. Cause: %s",
+                  this.catalogModelName, e.getMessage())
+              : String.format(
+                  "No AWS credentials found for Bedrock model %s: set credentials.accessKeyId and"
+                      + " credentials.secretAccessKey (or credentials.apiKey) in the embedding"
+                      + " model catalog, or give mongot an IAM role / AWS_ACCESS_KEY_ID and"
+                      + " AWS_SECRET_ACCESS_KEY in its environment. Cause: %s",
+                  this.catalogModelName, e.getMessage());
+      throw withCause(lookupFailure(this.credentialsLookup, message), e);
     }
+  }
+
+  /** Keeps the SDK's exception, whose own cause and stack the message alone would lose. */
+  private static RuntimeException withCause(RuntimeException failure, RuntimeException cause) {
+    // the provider exceptions have no constructor taking both a message and a cause
+    failure.initCause(cause);
+    return failure;
   }
 
   private HttpRequest buildRequest(

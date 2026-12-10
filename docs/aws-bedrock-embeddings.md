@@ -311,7 +311,8 @@ bill) again. Under sustained throttling a smaller `batchSize` wastes less.
 | Symptom | Cause and fix |
 | --- | --- |
 | `modelId … is not supported: only Amazon Titan Text Embeddings V2 …` (catalog load) | `modelId` names another Bedrock model. Use `amazon.titan-embed-text-v2:0`. |
-| `No AWS credentials found for Bedrock model …` | The catalog entry has no credentials and the default chain found none. Attach an IAM role, export `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` for the mongot service, or set `credentials` in the catalog. The message lists why each source came up empty. Retried for 5 minutes before the index fails; retried indefinitely if credentials were found earlier (see [Credentials](#credentials)). |
+| `No AWS credentials found for Bedrock model …` | The catalog entry has no credentials and the default chain found none. Attach an IAM role, export `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` for the mongot service, or set `credentials` in the catalog. The message lists why each source came up empty. Retried for 5 minutes before the index fails (see [Credentials](#credentials)). |
+| `AWS credential lookup for Bedrock model … failed after it had worked` | The default chain found credentials earlier but can't refresh them now, e.g. instance metadata or the container credentials endpoint is down. Retried until it recovers; the index waits. |
 | `No AWS region configured for Bedrock model …` | Set `modelConfig.region`, or `AWS_REGION` in mongot's environment. Retried like the credentials lookup above. |
 | `region must be an AWS region name such as us-east-1` (catalog load) | Fix `modelConfig.region`. |
 | `Region '…' for Bedrock model … is not an AWS region name` | `AWS_REGION` or the AWS profile holds something else. The index fails. |
