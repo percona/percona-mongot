@@ -1253,8 +1253,11 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
         Optional<Integer> batchTokenLimit,
         Optional<VectorAutoEmbedQuantization> quantization,
         Optional<Boolean> normalize) {
-      this.modelId = modelId;
-      this.region = region;
+      // blank reads as unset everywhere, so a blank workload override inherits the base value
+      // instead of clearing it (unlike credentials, where blank is an error, a blank model id or
+      // region only falls back to a default the operator can see)
+      this.modelId = modelId.filter(id -> !id.isBlank());
+      this.region = region.filter(name -> !name.isBlank());
       this.outputDimensions = outputDimensions;
       this.batchSize = batchSize;
       this.batchTokenLimit = batchTokenLimit;

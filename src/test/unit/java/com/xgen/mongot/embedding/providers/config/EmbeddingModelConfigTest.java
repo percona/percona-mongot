@@ -716,6 +716,31 @@ public class EmbeddingModelConfigTest {
   }
 
   @Test
+  public void testConsolidateBedrockModelConfig_blankOverride_inheritsBaseModelIdAndRegion() {
+    // a blank value reads as unset, so it must not clear the base value
+    BedrockModelConfig override =
+        new BedrockModelConfig(
+            Optional.of(""),
+            Optional.of("  "),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty());
+
+    EmbeddingModelConfig result =
+        bedrockModel(
+            Optional.of(
+                new WorkloadParams(
+                    Optional.of(override), Optional.empty(), Optional.empty(), Optional.empty())));
+
+    BedrockModelConfig query = (BedrockModelConfig) result.query().modelConfig();
+    assertEquals(Optional.of("amazon.titan-embed-text-v2:0"), query.modelId);
+    assertEquals(Optional.of("us-east-1"), query.region);
+    assertEquals(BASE_BEDROCK_MODEL_CONFIG, query);
+  }
+
+  @Test
   public void testConsolidateBedrockModelConfig_fullOverrideReplacesEveryField() {
     BedrockModelConfig override =
         new BedrockModelConfig(
