@@ -1878,6 +1878,61 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void redact_secretWithJsonEscapedSlash_isRedacted() {
+    // JSON encoders may write '/' as '\/'; the session token and secret key contain slashes
+    assertEquals(
+        "key=<REDACTED>",
+        BedrockClient.redact(
+            "key=wJalrXUtnFEMI\\/K7MDENG+bPxRfiCYEXAMPLEKEY", List.of(SECRET_KEY)));
+  }
+
+  @Test
+  public void redact_secretWithUnicodeEscapes_isRedacted() {
+    // e.g. an encoder with HTML escaping writes '=' as '='
+    assertEquals(
+        "token=<REDACTED>",
+        BedrockClient.redact("token=abc\\u002Fdef\\u002bghi\\u003d", List.of("abc/def+ghi=")));
+  }
+
+  @Test
+  public void redact_secretHoldingBackslashSequence_isRedactedAsGiven() {
+    // a plain-text answer quoting such a secret verbatim; decoding first would turn it into
+    // "abc/def" and the match would be lost
+    assertEquals(
+        "key=<REDACTED>", BedrockClient.redact("key=abc\\/def", List.of("abc\\/def")));
+  }
+
+  @Test
+  public void redact_escapedControlCharacter_staysEscaped() {
+    // decoded, it would split the log line
+    String newlineAsHexCode = "\\" + "u000a";
+    assertEquals(
+        "one\\ntwo" + newlineAsHexCode,
+        BedrockClient.redact("one\\ntwo" + newlineAsHexCode, List.of()));
+  }
+
+  @Test
+  public void embed_errorBodyWithEscapedSecret_redactedInLog() throws Exception {
+    BedrockClient client = newClient(bedrockModel(sessionKeys()));
+    String escapedSecret = SECRET_KEY.replace("/", "\\/");
+    BedrockClient.injectHttpClient(
+        client,
+        httpClientReturning(
+            response(
+                403,
+                "{\"message\":\"signature mismatch, secret " + escapedSecret + "\"}",
+                "InvalidSignatureException")));
+
+    assertThrows(
+        EmbeddingProviderNonTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+
+    String logged = loggedWarnings();
+    assertTrue(logged, logged.contains("signature mismatch, secret <REDACTED>"));
+    assertFalse(logged, logged.contains("K7MDENG"));
+  }
+
+  @Test
   public void redact_replacesEverySecretAndIgnoresEmptyOnes() {
     assertEquals(
         "key=<REDACTED> again=<REDACTED> other=<REDACTED>",

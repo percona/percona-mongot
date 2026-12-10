@@ -346,8 +346,8 @@ they reach `$vectorSearch` users and the index status, and Bedrock's answer can 
 AWS account, role and instance (an access-denied answer quotes the caller's ARN). Bedrock's
 answer itself is logged at most once a minute as `Bedrock answered N request(s) for model
 … with an error since the last report, latest: … Response body: …`. Secret keys, session
-tokens and API keys are stripped from it before it is logged, and it is cut to 500
-characters.
+tokens and API keys are stripped from it before it is logged, also where the JSON escapes
+their characters (`\/`, `\u003d`), and it is cut to 500 characters.
 
 ## Metrics
 

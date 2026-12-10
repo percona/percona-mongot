@@ -43,6 +43,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
@@ -109,6 +110,8 @@ public class BedrockClient implements ClientInterface {
   // x-amzn-errortype names such as AccessDeniedException; anything else (a proxy's own text) is
   // left out of exception messages
   private static final Pattern ERROR_TYPE_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9]{0,63}");
+  // a JSON escape that redact decodes: an escaped slash, quote or backslash, or a hex code
+  private static final Pattern JSON_ESCAPE = Pattern.compile("\\\\([/\"\\\\]|u[0-9a-fA-F]{4})");
 
   // throttling and too-long texts come in bursts: one log line per this, with a count
   private static final Duration LOG_INTERVAL = Duration.ofMinutes(1);
@@ -1183,17 +1186,45 @@ public class BedrockClient implements ClientInterface {
 
   /**
    * Strip credentials from provider text. A signature-mismatch response quotes the canonical
-   * request, session token included.
+   * request, session token included. The text is JSON, which may escape characters a secret
+   * contains (a session token's '/', '+' or '='), so the secrets are matched in the text as given
+   * and again after its JSON escapes are decoded; the first pass catches a secret that itself
+   * holds a backslash sequence, which decoding would change.
    */
   @VisibleForTesting
   static String redact(String message, List<String> secrets) {
-    @Var String redacted = message;
+    return replaceSecrets(decodeJsonEscapes(replaceSecrets(message, secrets)), secrets);
+  }
+
+  private static String replaceSecrets(String text, List<String> secrets) {
+    @Var String redacted = text;
     for (String secret : secrets) {
       if (!secret.isEmpty()) {
         redacted = redacted.replace(secret, REDACTED);
       }
     }
     return redacted;
+  }
+
+  /**
+   * Decodes the JSON escapes of a slash, a quote, a backslash, and of printable characters given
+   * as a hex code. Escaped control characters, such as a newline, stay escaped so the text remains
+   * one log line.
+   */
+  private static String decodeJsonEscapes(String text) {
+    return JSON_ESCAPE
+        .matcher(text)
+        .replaceAll(
+            escape -> {
+              String sequence = escape.group(1);
+              if (sequence.length() == 1) {
+                return Matcher.quoteReplacement(sequence);
+              }
+              char decoded = (char) Integer.parseInt(sequence.substring(1), 16);
+              return decoded < 0x20 || decoded == 0x7f
+                  ? Matcher.quoteReplacement(escape.group())
+                  : Matcher.quoteReplacement(String.valueOf(decoded));
+            });
   }
 
   private static HttpClient newHttpClient() {
