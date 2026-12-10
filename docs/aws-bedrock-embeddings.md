@@ -100,7 +100,8 @@ Rotating static keys, or replacing a `sessionToken` that expired:
 
 - **Credentials file** (`~/.aws/credentials`, `~/.aws/config`): edit the file, no restart
   needed. The SDK reads it again on every credentials lookup, and mongot looks
-  credentials up for every batch.
+  credentials up for every batch. This holds for credentials only: a region taken from
+  `~/.aws/config` is kept until mongot restarts (see below).
 - **Environment variables**: the environment of a running process can't change, so
   update the service's environment and restart mongot.
 
@@ -120,8 +121,11 @@ as it lasts: indexing waits at its checkpoint and catches up afterwards, and the
 not marked failed. Watch the logs and the `embeddingBatchErrors` and
 `embeddingProviderErrors` metrics (see
 [Metrics](#metrics)) to notice such an outage. The flip side: if you take the
-credentials away from a running mongot, it keeps retrying until it is restarted. The
-region lookup behaves the same way.
+credentials away from a running mongot, it keeps retrying until it is restarted.
+
+The default-chain region is different: it is retried the same way until the first lookup
+succeeds, but then it is kept until mongot restarts, so changing `AWS_REGION` or the
+region in `~/.aws/config` takes a restart.
 
 ## Region
 
