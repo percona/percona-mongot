@@ -300,7 +300,7 @@ per batch. Several batches run in parallel (one per embedding thread), but mongo
 at most 64 requests in flight per model and workload, however large `batchSize` is. If
 the sync runs into `ThrottlingException`, mongot backs off and retries per
 `errorHandlingConfig`; lower `batchSize` or ask AWS for a quota increase if that happens
-constantly. `rpsPerProvider` and `advancedConfigs.autoEmbedding.embeddingProviderRpsLimit`
+constantly. `rpsPerProvider` and `advancedConfigs.autoEmbedding.materializedView.embeddingProviderRpsLimit`
 count batches, not individual Bedrock requests.
 
 A batch is retried as a whole: when one of its requests is throttled, the texts that did
