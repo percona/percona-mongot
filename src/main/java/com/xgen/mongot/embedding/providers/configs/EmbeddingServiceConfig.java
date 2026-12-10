@@ -1814,8 +1814,9 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
 
     @Override
     public String getCredentialsUuID() {
-      // id for client-side rate limiting; the key id (not the secret) is enough to tell principals
-      // apart, and default-chain credentials share one bucket per model
+      // id for client-side rate limiting: the key id is enough to tell key pairs apart, so their
+      // secret is not used; an API key has no separate id, so it is hashed itself; default-chain
+      // credentials share one bucket per model
       String identity =
           hasApiKey()
               ? this.apiKey.orElseThrow()
