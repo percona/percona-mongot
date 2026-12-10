@@ -618,12 +618,13 @@ public class BedrockClient implements ClientInterface {
     try {
       uri = invokeUri(config.endpoint(), region, config.modelId());
     } catch (IllegalArgumentException e) {
+      // only providerEndpoint can get here: a region has passed isRegionName before it becomes
+      // the host, and the model id is URL-encoded into the path
       throw new EmbeddingProviderNonTransientException(
           String.format(
               "Invalid Bedrock endpoint for model %s: providerEndpoint must be a full URL with"
                   + " no query, fragment or user info, such as"
-                  + " https://bedrock-runtime.us-east-1.amazonaws.com; also check region and"
-                  + " modelId",
+                  + " https://bedrock-runtime.us-east-1.amazonaws.com",
               this.catalogModelName));
     }
     Optional<AwsCredentials> credentials =

@@ -729,6 +729,16 @@ public class BedrockClientTest {
             () -> client.embed(List.of("hello"), context(DIMS)));
 
     assertTrue(e.getMessage(), e.getMessage().contains("Invalid Bedrock endpoint"));
+    // only providerEndpoint can cause it, so the message must not send the operator elsewhere
+    assertFalse(e.getMessage(), e.getMessage().contains("modelId"));
+  }
+
+  @Test
+  public void invokeUri_modelIdWithReservedCharacters_staysInPath() {
+    // a model id can't make the URL invalid or move the route: it is always encoded
+    assertEquals(
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/a%20b%2Fc%3Fd%23e/invoke",
+        BedrockClient.invokeUri(Optional.empty(), "us-east-1", "a b/c?d#e").toString());
   }
 
   @Test
