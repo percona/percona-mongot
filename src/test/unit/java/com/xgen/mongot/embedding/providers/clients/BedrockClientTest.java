@@ -1864,6 +1864,62 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_newKindOfErrorAnswer_loggedAtOnce() throws Exception {
+    // the message points the operator at the log, so a 403 right after a logged 503 must not be
+    // swallowed by the once-a-minute limit; the clock doesn't move in this test
+    BedrockClient client = newClient(bedrockModel(staticKeys()));
+    BedrockClient.injectHttpClient(
+        client,
+        httpClient(
+            text ->
+                CompletableFuture.completedFuture(
+                    text.equals("denied")
+                        ? response(
+                            403, "{\"message\":\"not authorized\"}", "AccessDeniedException")
+                        : response(503, "{\"message\":\"unavailable\"}", ""))));
+
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("busy"), context(DIMS)));
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("busy"), context(DIMS)));
+    assertThrows(
+        EmbeddingProviderNonTransientException.class,
+        () -> client.embed(List.of("denied"), context(DIMS)));
+
+    String logged = loggedWarnings();
+    assertTrue(logged, logged.contains("with HTTP 403 AccessDeniedException"));
+    assertTrue(logged, logged.contains("not authorized"));
+    // the repeated 503 is counted, not logged again
+    assertEquals(logged, 1, logged.split("unavailable", -1).length - 1);
+  }
+
+  @Test
+  public void embed_rejectedRequestAfterTooLongText_loggedAtOnce() throws Exception {
+    // both are HTTP 400 ValidationException; the one that fails the index must still be logged
+    BedrockClient client = newClient(bedrockModel(staticKeys()));
+    BedrockClient.injectHttpClient(
+        client,
+        httpClient(
+            text ->
+                CompletableFuture.completedFuture(
+                    response(
+                        400,
+                        text.equals("too long")
+                            ? "{\"message\":\"Too many input tokens\"}"
+                            : "{\"message\":\"extraneous key [dimensions] is not permitted\"}",
+                        "ValidationException"))));
+
+    client.embed(List.of("too long"), context(DIMS));
+    assertThrows(
+        EmbeddingProviderNonTransientException.class,
+        () -> client.embed(List.of("other"), context(DIMS)));
+
+    assertTrue(loggedWarnings(), loggedWarnings().contains("extraneous key [dimensions]"));
+  }
+
+  @Test
   public void embed_errorTypeThatIsNotAName_leftOutOfMessage() throws Exception {
     // a proxy in front of a custom endpoint may put its own text in the header
     BedrockClient client = clientReturning(response(403, "{}", "denied for 10.0.0.5 by proxy"));

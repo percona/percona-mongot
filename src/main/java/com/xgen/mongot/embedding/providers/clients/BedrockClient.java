@@ -38,6 +38,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
@@ -107,6 +108,9 @@ public class BedrockClient implements ClientInterface {
 
   // same cap as Voyage: an error page from a proxy can be large
   private static final int MAX_LOGGED_RESPONSE_BODY_LENGTH = 500;
+  // kinds of error answer (status and error type) with their own log rate limit
+  private static final int MAX_ERROR_KINDS = 32;
+  private static final String OTHER_ERROR_KINDS = "other";
   // x-amzn-errortype names such as AccessDeniedException; anything else (a proxy's own text) is
   // left out of exception messages
   private static final Pattern ERROR_TYPE_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9]{0,63}");
@@ -148,8 +152,10 @@ public class BedrockClient implements ClientInterface {
   private final AtomicLong lastTooLongReportEpochMs = new AtomicLong();
   private final AtomicLong lastThrottleLogEpochMs = new AtomicLong();
   private final AtomicLong unloggedThrottles = new AtomicLong();
-  private final AtomicLong lastErrorAnswerLogEpochMs = new AtomicLong();
-  private final AtomicLong unloggedErrorAnswers = new AtomicLong();
+  // Bedrock's error answers, logged once a minute per kind (status and error type), so the first
+  // answer of a new kind, e.g. the 403 that fails an index, is logged at once
+  private final ConcurrentHashMap<String, ErrorAnswerLog> errorAnswerLogs =
+      new ConcurrentHashMap<>();
   private final AtomicLong lastBatchFailureLogEpochMs = new AtomicLong();
   private final AtomicLong unloggedFailedBatches = new AtomicLong();
   private volatile String lastTooLongSeenIn = "";
@@ -496,6 +502,38 @@ public class BedrockClient implements ClientInterface {
         tokens,
         BedrockApiSchema.TITAN_MAX_INPUT_TOKENS,
         this.lastTooLongSeenIn);
+  }
+
+  /** Rate-limit state of one kind of error answer, see {@link #logErrorAnswer}. */
+  private record ErrorAnswerLog(AtomicLong lastLoggedEpochMs, AtomicLong unlogged) {
+    ErrorAnswerLog() {
+      this(new AtomicLong(), new AtomicLong());
+    }
+  }
+
+  /**
+   * Logs Bedrock's answer at most once per {@link #LOG_INTERVAL} for each {@code kind} (status and
+   * error type), counting the ones in between. A kind not seen before is logged at once.
+   */
+  private void logErrorAnswer(String kind, String answer) {
+    // The error type comes from the server; past this many kinds they share one entry. A soft cap:
+    // threads seeing new kinds at once may add a few more.
+    String key =
+        this.errorAnswerLogs.containsKey(kind) || this.errorAnswerLogs.size() < MAX_ERROR_KINDS
+            ? kind
+            : OTHER_ERROR_KINDS;
+    ErrorAnswerLog state =
+        this.errorAnswerLogs.computeIfAbsent(key, ignored -> new ErrorAnswerLog());
+    long answers = state.unlogged().incrementAndGet();
+    if (dueForLog(state.lastLoggedEpochMs())) {
+      state.unlogged().addAndGet(-answers);
+      LOG.warn(
+          "Bedrock answered {} request(s) for model {} with {} since the last report, latest: {}",
+          answers,
+          this.catalogModelName,
+          key.equals(kind) ? kind : "errors of other kinds",
+          answer);
+    }
   }
 
   /** True at most once per {@link #LOG_INTERVAL} for one kind of log line. */
@@ -1065,26 +1103,28 @@ public class BedrockClient implements ClientInterface {
       throw new EmbeddingProviderRateLimitException(
           "Embedding provider rate limit exceeded, retry later");
     }
-    long errorAnswers = this.unloggedErrorAnswers.incrementAndGet();
-    if (dueForLog(this.lastErrorAnswerLogEpochMs)) {
-      this.unloggedErrorAnswers.addAndGet(-errorAnswers);
-      LOG.warn(
-          "Bedrock answered {} request(s) for model {} with an error since the last report,"
-              + " latest: {}",
-          errorAnswers,
-          this.catalogModelName,
+    boolean unknownModel = statusCode == 400 && rejectsModelId(response.body());
+    Optional<TooLong> tooLong =
+        statusCode == 400 && !unknownModel
+            ? rejectedInputSize(response.body())
+            : Optional.empty();
+    // A too-long text is summarized by reportTooLongTexts. A 400 that fails the index must not wait
+    // behind a per-text one with the same status and error type, so 400s are logged by outcome.
+    if (tooLong.isEmpty()) {
+      logErrorAnswer(
+          statusCode != 400
+              ? status
+              : status + (unknownModel ? " (unknown model)" : " (rejected request)"),
           answer);
     }
     String detail = status + "; Bedrock's answer is in the mongot log";
-    if (statusCode == 400 && rejectsModelId(response.body())) {
+    if (unknownModel) {
       // An unknown model id is a 400 as well, not a 404. Every text would get the same answer, and
       // as per-input errors they'd leave the index built but empty.
       this.invalidRequestCounter.increment();
       throw new EmbeddingProviderNonTransientException(
           "Bedrock does not know the model (" + detail + "): check modelId and region");
     }
-    Optional<TooLong> tooLong =
-        statusCode == 400 ? rejectedInputSize(response.body()) : Optional.empty();
     if (tooLong.isPresent()) {
       // only this text is too long, the rest of the batch is fine; reportTooLongTexts logs it
       this.invalidRequestCounter.increment();

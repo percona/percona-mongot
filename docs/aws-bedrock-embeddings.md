@@ -344,8 +344,11 @@ bill) again. Under sustained throttling a smaller `batchSize` wastes less.
 The error messages above carry only the HTTP status and Bedrock's error type, because
 they reach `$vectorSearch` users and the index status, and Bedrock's answer can name the
 AWS account, role and instance (an access-denied answer quotes the caller's ARN). Bedrock's
-answer itself is logged at most once a minute as `Bedrock answered N request(s) for model
-… with an error since the last report, latest: … Response body: …`. Secret keys, session
+answer itself is logged as `Bedrock answered N request(s) for model … with HTTP … since
+the last report, latest: … Response body: …`: the first answer of each kind (HTTP status
+and error type, and for a 400 whether the model is unknown or the request was rejected) at
+once, then at most once a minute per kind; past 32 kinds the rest share one line. Texts
+over Titan's limits are reported by the too-long summary instead. Secret keys, session
 tokens and API keys are stripped from it before it is logged, also where the JSON escapes
 their characters (`\/`, `\u003d`), and it is cut to 500 characters.
 
