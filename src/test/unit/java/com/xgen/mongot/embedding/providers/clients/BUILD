@@ -3,6 +3,7 @@ load("//bazel/java:test.bzl", "java_test_suite")
 java_test_suite(
     name = "clients",
     srcs = [
+        "BedrockClientTest.java",
         "ConnectionFailuresTest.java",
         "EmbeddingClientFactoryTest.java",
         "HuggingFaceClientTest.java",
@@ -27,5 +28,6 @@ java_test_suite(
         "@maven//:org_mockito_mockito_core",
         "@maven//:org_mockito_mockito_subclass",  #keep
         "@maven//:org_mongodb_bson",
+        "@maven//:software_amazon_awssdk_auth",
     ],
 )

@@ -214,3 +214,57 @@ configs:
   #       jitter: 0.1
   #     credentials:
   #       apiToken: "<your-hugging-face-access-token>"
+
+  # ---------------------------------------------------------------------------
+  # Amazon Bedrock via the AWS_BEDROCK provider (commented example template).
+  # See docs/aws-bedrock-embeddings.md.
+  #
+  # Uncomment and set your region and credentials to enable. It is left disabled
+  # by default because it needs an AWS account with access to the model.
+  #
+  # Requests go to Bedrock's InvokeModel API:
+  #   https://bedrock-runtime.{region}.amazonaws.com/model/{modelId}/invoke
+  # Amazon Titan Text Embeddings V2 is the supported model family.
+  #
+  # - modelId is the Bedrock model id (amazon.titan-embed-text-v2:0) or its ARN;
+  #   other Bedrock models are rejected when the catalog loads. modelName is the
+  #   name used in index definitions; modelId defaults to it.
+  # - region (an AWS region name such as us-east-1) picks the endpoint and the
+  #   SigV4 signing scope. When omitted it is taken from AWS_REGION,
+  #   ~/.aws/config or instance metadata.
+  # - credentials selects how requests are authenticated:
+  #     accessKeyId + secretAccessKey (+ sessionToken): SigV4 with these keys.
+  #     apiKey: an Amazon Bedrock API key, sent as a Bearer token.
+  #     {} (nothing set): SigV4 with the AWS default credential chain, i.e.
+  #       AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, a ~/.aws profile, an ECS
+  #       task role, EKS Pod Identity or an EC2 instance profile.
+  #   The IAM principal needs bedrock:InvokeModel on the model.
+  # - outputDimensions must be 256, 512 or 1024 (default 1024). It is only the
+  #   default for an index without numDimensions; the index's numDimensions is
+  #   what Titan receives as `dimensions`, and must be one of the same three.
+  # - Titan takes one text per call, so batchSize is the number of concurrent
+  #   requests per batch. A text over 8192 tokens or 50000 characters is not
+  #   truncated: its document is indexed without a vector. normalize is sent
+  #   only when set (Titan normalizes by default). Float vectors only.
+  # - providerEndpoint (optional) replaces the base URL, e.g. a VPC interface
+  #   endpoint or bedrock-runtime-fips. It must be a full http(s):// URL;
+  #   /model/{modelId}/invoke is always appended.
+  #
+  # - modelName: titan-embed-text-v2
+  #   embeddingProvider: AWS_BEDROCK
+  #   config:
+  #     modelConfig:
+  #       modelId: amazon.titan-embed-text-v2:0
+  #       region: us-east-1
+  #       batchSize: 8
+  #       batchTokenLimit: 65536
+  #       outputDimensions: 1024
+  #       quantization: float
+  #     errorHandlingConfig:
+  #       maxRetries: 10
+  #       initialRetryWaitMs: 500
+  #       maxRetryWaitMs: 30000
+  #       jitter: 0.1
+  #     credentials:
+  #       accessKeyId: "<your-aws-access-key-id>"
+  #       secretAccessKey: "<your-aws-secret-access-key>"

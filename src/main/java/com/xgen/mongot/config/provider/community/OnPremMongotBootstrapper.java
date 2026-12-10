@@ -827,8 +827,8 @@ public class OnPremMongotBootstrapper {
       LOG.info(
           "Auto-embedding is enabled but no usable embedding models are configured; the "
               + "subsystem will be inactive. Configure Voyage credentials, a reachable "
-              + "OPENAI_COMPATIBLE endpoint, or a HUGGINGFACE_INFERENCE apiToken to activate "
-              + "models.");
+              + "OPENAI_COMPATIBLE endpoint, a HUGGINGFACE_INFERENCE apiToken, or an "
+              + "AWS_BEDROCK model to activate models.");
       return emptyEmbeddingServiceManager(meterRegistry, mongotConfigs);
     }
 
