@@ -43,6 +43,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.Nullable;
@@ -105,6 +106,9 @@ public class BedrockClient implements ClientInterface {
 
   // same cap as Voyage: an error page from a proxy can be large
   private static final int MAX_LOGGED_RESPONSE_BODY_LENGTH = 500;
+  // x-amzn-errortype names such as AccessDeniedException; anything else (a proxy's own text) is
+  // left out of exception messages
+  private static final Pattern ERROR_TYPE_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9]{0,63}");
 
   // throttling and too-long texts come in bursts: one log line per this, with a count
   private static final Duration LOG_INTERVAL = Duration.ofMinutes(1);
@@ -141,6 +145,8 @@ public class BedrockClient implements ClientInterface {
   private final AtomicLong lastTooLongReportEpochMs = new AtomicLong();
   private final AtomicLong lastThrottleLogEpochMs = new AtomicLong();
   private final AtomicLong unloggedThrottles = new AtomicLong();
+  private final AtomicLong lastErrorAnswerLogEpochMs = new AtomicLong();
+  private final AtomicLong unloggedErrorAnswers = new AtomicLong();
   private final AtomicLong lastBatchFailureLogEpochMs = new AtomicLong();
   private final AtomicLong unloggedFailedBatches = new AtomicLong();
   private volatile String lastTooLongSeenIn = "";
@@ -1025,11 +1031,18 @@ public class BedrockClient implements ClientInterface {
     Optional<Integer> httpStatus = Optional.of(statusCode);
     // e.g. "ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/"
     String errorType = response.headers().firstValue("x-amzn-errortype").orElse("");
-    String detail =
+    // Exception messages reach $vectorSearch users and the index status, so they carry only the
+    // status and the error type's name. Bedrock's answer can name the AWS account, role and
+    // instance (an access-denied body quotes the caller's ARN), so it only goes to the log.
+    String typeName = errorType.split(":", 2)[0];
+    String status =
+        ERROR_TYPE_NAME.matcher(typeName).matches()
+            ? String.format("HTTP %d %s", statusCode, typeName)
+            : String.format("HTTP %d", statusCode);
+    String answer =
         String.format(
-            "HTTP %d%s. Response body: %s",
-            statusCode,
-            errorType.isEmpty() ? "" : " " + errorType.split(":", 2)[0],
+            "%s. Response body: %s",
+            status,
             StringUtils.abbreviate(
                 redact(response.body(), secrets), MAX_LOGGED_RESPONSE_BODY_LENGTH));
 
@@ -1037,7 +1050,6 @@ public class BedrockClient implements ClientInterface {
     if (statusCode == 429
         || errorType.startsWith("ThrottlingException")
         || errorType.startsWith("ServiceQuotaExceededException")) {
-      // the exception text reaches the user, so the provider's answer only goes to the log
       long throttled = this.unloggedThrottles.incrementAndGet();
       if (dueForLog(this.lastThrottleLogEpochMs)) {
         this.unloggedThrottles.addAndGet(-throttled);
@@ -1045,11 +1057,22 @@ public class BedrockClient implements ClientInterface {
             "Bedrock throttled {} request(s) for model {} since the last report, latest: {}",
             throttled,
             this.catalogModelName,
-            detail);
+            answer);
       }
       throw new EmbeddingProviderRateLimitException(
           "Embedding provider rate limit exceeded, retry later");
     }
+    long errorAnswers = this.unloggedErrorAnswers.incrementAndGet();
+    if (dueForLog(this.lastErrorAnswerLogEpochMs)) {
+      this.unloggedErrorAnswers.addAndGet(-errorAnswers);
+      LOG.warn(
+          "Bedrock answered {} request(s) for model {} with an error since the last report,"
+              + " latest: {}",
+          errorAnswers,
+          this.catalogModelName,
+          answer);
+    }
+    String detail = status + "; Bedrock's answer is in the mongot log";
     if (statusCode == 400 && rejectsModelId(response.body())) {
       // An unknown model id is a 400 as well, not a 404. Every text would get the same answer, and
       // as per-input errors they'd leave the index built but empty.
@@ -1064,7 +1087,13 @@ public class BedrockClient implements ClientInterface {
       this.invalidRequestCounter.increment();
       noteTooLong(tooLong.get(), context);
       return new VectorOrError(
-          "Got invalid request, fail fast and give up retries (" + detail + ")");
+          tooLong.get() == TooLong.TOKENS
+              ? String.format(
+                  "Text is over the %d-token limit of Amazon Titan Text Embeddings V2 (%s)",
+                  BedrockApiSchema.TITAN_MAX_INPUT_TOKENS, status)
+              : String.format(
+                  "Text is over the %d-character limit of Amazon Titan Text Embeddings V2 (%s)",
+                  BedrockApiSchema.TITAN_MAX_INPUT_CHARACTERS, status));
     }
     if (statusCode == 400) {
       // Anything else is about the request itself (a non-Titan-V2 model, unsupported throughput

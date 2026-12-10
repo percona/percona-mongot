@@ -16,6 +16,9 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
 import com.xgen.mongot.embedding.EmbeddingRequestContext;
@@ -79,12 +82,16 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.bson.BsonDocument;
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.function.ThrowingRunnable;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
@@ -92,6 +99,31 @@ import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 
 public class BedrockClientTest {
+
+  private final ListAppender<ILoggingEvent> log = new ListAppender<>();
+
+  @Before
+  public void captureLog() {
+    this.log.start();
+    bedrockLogger().addAppender(this.log);
+  }
+
+  @After
+  public void releaseLog() {
+    bedrockLogger().detachAppender(this.log);
+  }
+
+  private static ch.qos.logback.classic.Logger bedrockLogger() {
+    return (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(BedrockClient.class);
+  }
+
+  /** Everything BedrockClient logged at WARN during the test, one line per event. */
+  private String loggedWarnings() {
+    return this.log.list.stream()
+        .filter(event -> event.getLevel() == Level.WARN)
+        .map(ILoggingEvent::getFormattedMessage)
+        .collect(Collectors.joining("\n"));
+  }
 
   private static final EmbeddingServiceConfig.ErrorHandlingConfig RETRY_CONFIG =
       new EmbeddingServiceConfig.ErrorHandlingConfig(3, 10L, 10L, 0.1);
@@ -1298,8 +1330,11 @@ public class BedrockClientTest {
             EmbeddingProviderNonTransientException.class,
             () -> client.embed(List.of("one", "two"), context(DIMS)));
 
-    assertTrue(e.getMessage(), e.getMessage().contains("extraneous key [dimensions]"));
+    assertTrue(e.getMessage(), e.getMessage().contains("HTTP 400 ValidationException"));
     assertTrue(e.getMessage(), e.getMessage().contains("Titan Text Embeddings V2"));
+    // Bedrock's answer is for the operator, in the log
+    assertFalse(e.getMessage(), e.getMessage().contains("extraneous key"));
+    assertTrue(loggedWarnings(), loggedWarnings().contains("extraneous key [dimensions]"));
   }
 
   @Test
@@ -1657,9 +1692,11 @@ public class BedrockClientTest {
             EmbeddingProviderTransientException.class,
             () -> client.embed(List.of("hello"), context(DIMS)));
 
-    assertTrue(e.getMessage(), e.getMessage().contains("<html>xxx"));
-    assertFalse(e.getMessage(), e.getMessage().contains("</html>"));
-    assertTrue(e.getMessage(), e.getMessage().length() < 700);
+    assertFalse(e.getMessage(), e.getMessage().contains("<html>"));
+    String logged = loggedWarnings();
+    assertTrue(logged, logged.contains("<html>xxx"));
+    assertFalse(logged, logged.contains("</html>"));
+    assertTrue(logged, logged.contains("x..."));
   }
 
   @Test
@@ -1794,10 +1831,50 @@ public class BedrockClientTest {
             EmbeddingProviderNonTransientException.class,
             () -> client.embed(List.of("hello"), context(DIMS)));
 
-    assertFalse(e.getMessage(), e.getMessage().contains(SESSION_TOKEN));
-    assertFalse(e.getMessage(), e.getMessage().contains(SECRET_KEY));
-    assertTrue(e.getMessage(), e.getMessage().contains("<REDACTED>"));
     assertTrue(e.getMessage(), e.getMessage().contains("signature mismatch"));
+    String logged = loggedWarnings();
+    assertTrue(logged, logged.contains("The request signature we calculated"));
+    assertFalse(logged, logged.contains(SESSION_TOKEN));
+    assertFalse(logged, logged.contains(SECRET_KEY));
+    assertTrue(logged, logged.contains("<REDACTED>"));
+  }
+
+  @Test
+  public void embed_accessDenied_keepsCallerArnOutOfMessage() throws Exception {
+    // the message reaches $vectorSearch users and the index status; the ARN names the account,
+    // role and instance
+    String arn = "arn:aws:sts::123456789012:assumed-role/mongot-prod/i-0abc";
+    BedrockClient client =
+        clientReturning(
+            response(
+                403,
+                "{\"message\":\"User: " + arn + " is not authorized to perform:"
+                    + " bedrock:InvokeModel\"}",
+                "AccessDeniedException:http://internal.amazon.com/coral/"));
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertFalse(e.getMessage(), e.getMessage().contains("123456789012"));
+    assertTrue(e.getMessage(), e.getMessage().contains("HTTP 403 AccessDeniedException"));
+    assertTrue(e.getMessage(), e.getMessage().contains("in the mongot log"));
+    assertTrue(loggedWarnings(), loggedWarnings().contains(arn));
+  }
+
+  @Test
+  public void embed_errorTypeThatIsNotAName_leftOutOfMessage() throws Exception {
+    // a proxy in front of a custom endpoint may put its own text in the header
+    BedrockClient client = clientReturning(response(403, "{}", "denied for 10.0.0.5 by proxy"));
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertFalse(e.getMessage(), e.getMessage().contains("10.0.0.5"));
+    assertTrue(e.getMessage(), e.getMessage().contains("HTTP 403;"));
   }
 
   @Test
@@ -2466,7 +2543,7 @@ public class BedrockClientTest {
       assertTrue(results.get(0).vector.isPresent());
       String error = results.get(1).errorMessage.orElseThrow();
       assertTrue(error, error.contains("HTTP 400 ValidationException"));
-      assertTrue(error, error.contains("Too many input tokens"));
+      assertTrue(error, error.contains("8192-token limit"));
 
       assertThrows(
           EmbeddingProviderRateLimitException.class,

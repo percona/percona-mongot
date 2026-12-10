@@ -336,13 +336,18 @@ bill) again. Under sustained throttling a smaller `batchSize` wastes less.
 | `Invalid Bedrock endpoint for model …` | `providerEndpoint` isn't a full `http(s)://` URL, or it has a query (`?…`), a fragment (`#…`) or user info (`user@host`). |
 | `Got client error (HTTP 404 …)` | The request reached something that isn't Bedrock Runtime; check `providerEndpoint`. |
 | `Text is N characters, over the 50000-character limit …; not sent to Bedrock` | The text is too long; see [Long texts](#long-texts). That document gets no vector, the rest are unaffected. |
-| `Got invalid request … (HTTP 400 ValidationException …)` | Bedrock rejected one text as too long (`Too many input tokens`, `expected maxLength: 50000`); see [Long texts](#long-texts). That document gets no vector, the rest are unaffected. |
+| `Text is over the 8192-token limit of Amazon Titan Text Embeddings V2 (HTTP 400 ValidationException)`, or `… 50000-character limit …` | Bedrock rejected one text as too long; see [Long texts](#long-texts). The character variant is rare, since mongot holds back texts over 50,000 characters itself. That document gets no vector, the rest are unaffected. |
 | `Embedding provider rate limit exceeded, retry later` | Bedrock quota hit (`ThrottlingException`, `ServiceQuotaExceededException`). Retried with backoff; lower `batchSize` if it persists. Bedrock's own answer is logged at most once a minute as `Bedrock throttled N request(s) for model …`. |
 | `Model timeout (HTTP 408 …)`, `Model error (HTTP 424 …)`, `HTTP 5xx` | Service-side trouble. Retried with backoff per `errorHandlingConfig`. |
 | `returned N-dimensional vectors but the index expects M` | The endpoint answered with a vector of the wrong size; it is probably not Titan Text Embeddings V2. |
 
-Secret keys, session tokens and API keys are stripped from Bedrock's error text before
-it is logged, and the text is cut to 500 characters.
+The error messages above carry only the HTTP status and Bedrock's error type, because
+they reach `$vectorSearch` users and the index status, and Bedrock's answer can name the
+AWS account, role and instance (an access-denied answer quotes the caller's ARN). Bedrock's
+answer itself is logged at most once a minute as `Bedrock answered N request(s) for model
+… with an error since the last report, latest: … Response body: …`. Secret keys, session
+tokens and API keys are stripped from it before it is logged, and it is cut to 500
+characters.
 
 ## Metrics
 

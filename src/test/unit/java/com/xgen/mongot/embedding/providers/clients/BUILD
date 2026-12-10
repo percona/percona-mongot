@@ -21,6 +21,8 @@ java_test_suite(
         "//src/main/java/com/xgen/mongot/metrics",
         "//src/main/java/com/xgen/mongot/util",
         "//src/main/java/com/xgen/mongot/util/bson",
+        "@maven//:ch_qos_logback_logback_classic",
+        "@maven//:ch_qos_logback_logback_core",
         "@maven//:com_google_errorprone_error_prone_annotations",
         "@maven//:io_micrometer_micrometer_core",
         "@maven//:io_micrometer_micrometer_registry_prometheus",
@@ -28,6 +30,7 @@ java_test_suite(
         "@maven//:org_mockito_mockito_core",
         "@maven//:org_mockito_mockito_subclass",  #keep
         "@maven//:org_mongodb_bson",
+        "@maven//:org_slf4j_slf4j_api",
         "@maven//:software_amazon_awssdk_auth",
     ],
 )
