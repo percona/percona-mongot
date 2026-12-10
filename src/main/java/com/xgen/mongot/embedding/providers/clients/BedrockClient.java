@@ -38,11 +38,14 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.Nullable;
@@ -92,8 +95,9 @@ public class BedrockClient implements ClientInterface {
   /** SigV4 service name; {@code bedrock-runtime} is only the endpoint prefix. */
   private static final String SIGNING_NAME = "bedrock";
 
-  // how long a lookup that never worked is retried before the index fails; long enough for IMDS or
-  // a container credentials endpoint to come up after start
+  // How long a lookup that never worked is retried before the index fails, counted from its first
+  // failure: the default-chain region and credentials, and the regional host name of a region the
+  // SDK doesn't know. Long enough for IMDS or a container credentials endpoint to come up.
   @VisibleForTesting static final Duration DEFAULT_CHAIN_GRACE = Duration.ofMinutes(5);
 
   /**
@@ -104,6 +108,14 @@ public class BedrockClient implements ClientInterface {
 
   // same cap as Voyage: an error page from a proxy can be large
   private static final int MAX_LOGGED_RESPONSE_BODY_LENGTH = 500;
+  // kinds of error answer (status and error type) with their own log rate limit
+  private static final int MAX_ERROR_KINDS = 32;
+  private static final String OTHER_ERROR_KINDS = "other";
+  // x-amzn-errortype names such as AccessDeniedException; anything else (a proxy's own text) is
+  // left out of exception messages
+  private static final Pattern ERROR_TYPE_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9]{0,63}");
+  // a JSON escape that redact decodes: an escaped slash, quote or backslash, or a hex code
+  private static final Pattern JSON_ESCAPE = Pattern.compile("\\\\([/\"\\\\]|u[0-9a-fA-F]{4})");
 
   // throttling and too-long texts come in bursts: one log line per this, with a count
   private static final Duration LOG_INTERVAL = Duration.ofMinutes(1);
@@ -129,9 +141,10 @@ public class BedrockClient implements ClientInterface {
   private final DistributionSummary inputTokenDistribution;
   private final Supplier<AwsCredentialsProvider> defaultCredentialsProvider;
   private final Supplier<String> defaultRegion;
-  // SigV4 timestamps and the default-chain grace window; fixed or stepped in tests
+  // SigV4 timestamps, the lookup grace window and log rate limits; fixed or stepped in tests
   private final Clock clock;
   private final Semaphore inFlight = new Semaphore(MAX_IN_FLIGHT_REQUESTS);
+  private volatile Tags scopeTags;
 
   // texts over Titan's limits not yet in a log line, see reportTooLongTexts
   private final AtomicLong unreportedOverCharacters = new AtomicLong();
@@ -139,6 +152,10 @@ public class BedrockClient implements ClientInterface {
   private final AtomicLong lastTooLongReportEpochMs = new AtomicLong();
   private final AtomicLong lastThrottleLogEpochMs = new AtomicLong();
   private final AtomicLong unloggedThrottles = new AtomicLong();
+  // Bedrock's error answers, logged once a minute per kind (status and error type), so the first
+  // answer of a new kind, e.g. the 403 that fails an index, is logged at once
+  private final ConcurrentHashMap<String, ErrorAnswerLog> errorAnswerLogs =
+      new ConcurrentHashMap<>();
   private final AtomicLong lastBatchFailureLogEpochMs = new AtomicLong();
   private final AtomicLong unloggedFailedBatches = new AtomicLong();
   private volatile String lastTooLongSeenIn = "";
@@ -205,7 +222,9 @@ public class BedrockClient implements ClientInterface {
   /** Guarded by {@code synchronized(this)}. 0 means never. */
   private long lastConnectionFailureRenewalEpochMs;
 
-  // the default chains can hit instance metadata, so they are looked up once, on first use
+  // The default chains can hit instance metadata, so they are built on first use, not at startup.
+  // The region is then kept until restart; credentials are resolved every batch, through a
+  // provider that caches and refreshes them itself.
   private final LookupState regionLookup = new LookupState();
   private final LookupState credentialsLookup = new LookupState();
   @Nullable private volatile String cachedDefaultRegion;
@@ -253,6 +272,7 @@ public class BedrockClient implements ClientInterface {
     this.httpClientCreatedEpochMs = System.currentTimeMillis();
     this.requestConfig =
         buildRequestConfig(this.catalogModelName, workloadParams, new LookupState());
+    this.scopeTags = scopeTags(workloadParams);
     LOG.debug(
         "Initialized Bedrock client: model={}, modelId={}, region={}, tier={}, auth={}",
         this.catalogModelName,
@@ -291,9 +311,12 @@ public class BedrockClient implements ClientInterface {
                   + " numDimensions",
               this.catalogModelName, context.outputDimension()));
     }
-    // Titan rejects empty strings: skip them and back-fill EMPTY_INPUT_ERROR
-    if (inputs.stream().allMatch(String::isEmpty)) {
-      return inputs.stream().map(ignored -> VectorOrError.EMPTY_INPUT_ERROR).toList();
+    // Titan rejects empty and over-long texts: answer those before any AWS lookup, so a batch of
+    // only such texts needs no credentials or region
+    List<Optional<VectorOrError>> answeredLocally =
+        inputs.stream().map(input -> answerLocally(input, context)).toList();
+    if (answeredLocally.stream().allMatch(Optional::isPresent)) {
+      return answeredLocally.stream().map(Optional::orElseThrow).toList();
     }
 
     RequestConfig config = this.requestConfig;
@@ -309,16 +332,14 @@ public class BedrockClient implements ClientInterface {
         context.collectionName());
 
     renewHttpClientIfStale();
-    // inputs that get no request keep their answer here
-    List<Optional<VectorOrError>> answeredLocally = new ArrayList<>(inputs.size());
     List<Optional<Sent>> pending = new ArrayList<>(inputs.size());
-    for (String input : inputs) {
-      Optional<VectorOrError> local = answerLocally(input, context);
-      answeredLocally.add(local);
-      if (local.isPresent()) {
+    for (int i = 0; i < inputs.size(); i++) {
+      // inputs answered locally get no request
+      if (answeredLocally.get(i).isPresent()) {
         pending.add(Optional.empty());
         continue;
       }
+      String input = inputs.get(i);
       try {
         this.inFlight.acquire();
       } catch (InterruptedException e) {
@@ -328,8 +349,8 @@ public class BedrockClient implements ClientInterface {
             e, EmbeddingProviderTransientException.Reason.THREAD_INTERRUPTED);
       }
       // Sign only now: a request can wait for a permit longer than the ~5 minutes a SigV4
-      // signature is accepted. Bad credentials still fail on the first one, before anything is
-      // sent.
+      // signature is accepted. Malformed credentials (a control character in a key) still fail on
+      // the first one, before anything is sent; wrong but well-formed keys get a 403 from AWS.
       HttpRequest request;
       try {
         request = buildRequest(input, context.outputDimension(), config, target);
@@ -338,9 +359,20 @@ public class BedrockClient implements ClientInterface {
         cancelAll(pending);
         throw e;
       }
-      // read it per request: another thread may have renewed it while this one waited
-      HttpClient client = this.httpClient;
-      pending.add(Optional.of(new Sent(send(client, request), client)));
+      // Read the client per request, since another thread may have renewed it while this one
+      // waited, and send under the renewal lock: a client replaced between the read and the send
+      // would already be shutting down and fail the request.
+      Sent sent;
+      try {
+        synchronized (this) {
+          HttpClient client = this.httpClient;
+          sent = new Sent(send(client, request), client);
+        }
+      } catch (RuntimeException e) {
+        cancelAll(pending);
+        throw e;
+      }
+      pending.add(Optional.of(sent));
     }
 
     // Wait for every request before failing: a batch is retried as a whole, and bailing out on the
@@ -357,8 +389,7 @@ public class BedrockClient implements ClientInterface {
         continue;
       }
       try {
-        Embedded embedded =
-            toResult(await(sent.get(), pending, target), context, target, secrets);
+        Embedded embedded = toResult(await(sent.get(), pending, target), context, target, secrets);
         results.add(embedded.result());
         inputTokens += embedded.inputTokens();
       } catch (EmbeddingProviderNonTransientException e) {
@@ -386,15 +417,16 @@ public class BedrockClient implements ClientInterface {
             first.getMessage());
       }
     }
+    // the requests that succeeded are billed even when others failed and the batch is retried
+    if (inputTokens > 0) {
+      this.inputTokenDistribution.record(inputTokens);
+    }
     // a non-transient failure (bad credentials, unknown model) won't get better on retry
     if (nonTransient.isPresent()) {
       throw nonTransient.get();
     }
     if (transientFailure.isPresent()) {
       throw transientFailure.get();
-    }
-    if (inputTokens > 0) {
-      this.inputTokenDistribution.record(inputTokens);
     }
     return results;
   }
@@ -471,6 +503,38 @@ public class BedrockClient implements ClientInterface {
         this.lastTooLongSeenIn);
   }
 
+  /** Rate-limit state of one kind of error answer, see {@link #logErrorAnswer}. */
+  private record ErrorAnswerLog(AtomicLong lastLoggedEpochMs, AtomicLong unlogged) {
+    ErrorAnswerLog() {
+      this(new AtomicLong(), new AtomicLong());
+    }
+  }
+
+  /**
+   * Logs Bedrock's answer at most once per {@link #LOG_INTERVAL} for each {@code kind} (status and
+   * error type), counting the ones in between. A kind not seen before is logged at once.
+   */
+  private void logErrorAnswer(String kind, String answer) {
+    // The error type comes from the server; past this many kinds they share one entry. A soft cap:
+    // threads seeing new kinds at once may add a few more.
+    String key =
+        this.errorAnswerLogs.containsKey(kind) || this.errorAnswerLogs.size() < MAX_ERROR_KINDS
+            ? kind
+            : OTHER_ERROR_KINDS;
+    ErrorAnswerLog state =
+        this.errorAnswerLogs.computeIfAbsent(key, ignored -> new ErrorAnswerLog());
+    long answers = state.unlogged().incrementAndGet();
+    if (dueForLog(state.lastLoggedEpochMs())) {
+      state.unlogged().addAndGet(-answers);
+      LOG.warn(
+          "Bedrock answered {} request(s) for model {} with {} since the last report, latest: {}",
+          answers,
+          this.catalogModelName,
+          key.equals(kind) ? kind : "errors of other kinds",
+          answer);
+    }
+  }
+
   /** True at most once per {@link #LOG_INTERVAL} for one kind of log line. */
   private boolean dueForLog(AtomicLong lastLoggedEpochMs) {
     long now = this.clock.millis();
@@ -479,8 +543,10 @@ public class BedrockClient implements ClientInterface {
   }
 
   /**
-   * Same counter and tags as the other providers' {@code embeddingProviderErrors}: one per failed
-   * {@link #embed} call that will be retried.
+   * Same counter and tag keys as Voyage's {@code embeddingProviderErrors}, the only other provider
+   * that records it: one per failed {@link #embed} call that will be retried. Prometheus drops a
+   * meter whose tag keys differ from those already registered under its name, so with both
+   * providers in one process one of them would go missing.
    */
   private void recordProviderError(EmbeddingProviderTransientException e, boolean rebatchAttempt) {
     Optional<Integer> httpStatusCode =
@@ -493,19 +559,21 @@ public class BedrockClient implements ClientInterface {
         .counter(
             "embeddingProviderErrors",
             Tags.of(
-                "exceptionType",
-                "EmbeddingProviderTransientException",
-                "reason",
-                e.getReason().name().toLowerCase(Locale.ROOT),
-                "errorCode",
-                httpStatusCode.map(Object::toString).orElse("none"),
-                "rebatchAttempt",
-                String.valueOf(rebatchAttempt)))
+                    "exceptionType",
+                    "EmbeddingProviderTransientException",
+                    "reason",
+                    e.getReason().name().toLowerCase(Locale.ROOT),
+                    "errorCode",
+                    httpStatusCode.map(Object::toString).orElse("none"),
+                    "rebatchAttempt",
+                    String.valueOf(rebatchAttempt))
+                .and(this.scopeTags))
         .increment();
   }
 
   @Override
   public void updateConfig(EmbeddingModelConfig.ConsolidatedWorkloadParams workloadParams) {
+    this.scopeTags = scopeTags(workloadParams);
     RequestConfig previous = this.requestConfig;
     RequestConfig updated =
         buildRequestConfig(this.catalogModelName, workloadParams, previous.regionalHostLookup());
@@ -514,6 +582,15 @@ public class BedrockClient implements ClientInterface {
         previous.region().equals(updated.region()) && previous.endpoint().equals(updated.endpoint())
             ? updated
             : updated.withNewHostLookup();
+  }
+
+  /** The inference-scope tags Voyage puts on its provider metrics, from the same config. */
+  private static Tags scopeTags(EmbeddingModelConfig.ConsolidatedWorkloadParams workloadParams) {
+    return Tags.of(
+        "inferenceCloud",
+        workloadParams.inferenceScope().cloud(),
+        "inferenceGeography",
+        workloadParams.inferenceScope().geography());
   }
 
   @VisibleForTesting
@@ -587,11 +664,13 @@ public class BedrockClient implements ClientInterface {
     try {
       uri = invokeUri(config.endpoint(), region, config.modelId());
     } catch (IllegalArgumentException e) {
+      // only providerEndpoint can get here: a region has passed isRegionName before it becomes
+      // the host, and the model id is URL-encoded into the path
       throw new EmbeddingProviderNonTransientException(
           String.format(
-              "Invalid Bedrock endpoint for model %s: providerEndpoint must be a full URL such as"
-                  + " https://bedrock-runtime.us-east-1.amazonaws.com; also check region and"
-                  + " modelId",
+              "Invalid Bedrock endpoint for model %s: providerEndpoint must be a full URL with"
+                  + " no query, fragment or user info, such as"
+                  + " https://bedrock-runtime.us-east-1.amazonaws.com",
               this.catalogModelName));
     }
     Optional<AwsCredentials> credentials =
@@ -614,16 +693,23 @@ public class BedrockClient implements ClientInterface {
         endpoint
             .map(url -> url.replaceAll("/+$", ""))
             .orElseGet(() -> "https://bedrock-runtime." + region + ".amazonaws.com");
-    // model ids carry ':' and ARNs carry '/', both of which must be escaped in the path
-    URI uri = URI.create(base + "/model/" + SdkHttpUtils.urlEncode(modelId) + "/invoke");
+    URI baseUri = URI.create(base);
     // "host:port" without a scheme parses fine, as scheme "host", and only fails inside the JDK
     // client
-    String scheme = uri.getScheme();
-    if (uri.getHost() == null
+    String scheme = baseUri.getScheme();
+    if (baseUri.getHost() == null
         || !("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))) {
       throw new IllegalArgumentException("not an absolute http(s) URL");
     }
-    return uri;
+    // the route is appended to the path: a query or fragment would swallow it, and user info
+    // has no place in a request signed or authorized by other means
+    if (baseUri.getRawQuery() != null
+        || baseUri.getRawFragment() != null
+        || baseUri.getRawUserInfo() != null) {
+      throw new IllegalArgumentException("query, fragment or user info in the endpoint");
+    }
+    // model ids carry ':' and ARNs carry '/', both of which must be escaped in the path
+    return URI.create(base + "/model/" + SdkHttpUtils.urlEncode(modelId) + "/invoke");
   }
 
   private String resolveDefaultRegion() {
@@ -637,13 +723,17 @@ public class BedrockClient implements ClientInterface {
       this.regionLookup.succeeded();
       return region;
     } catch (RuntimeException e) {
-      // the SDK throws SdkClientException when no provider in the chain has a region
-      throw lookupFailure(
-          this.regionLookup,
-          String.format(
-              "No AWS region configured for Bedrock model %s: set modelConfig.region in the"
-                  + " embedding model catalog, or AWS_REGION in mongot's environment. Cause: %s",
-              this.catalogModelName, e.getMessage()));
+      // the SDK throws SdkClientException when no provider in the chain has a region; once one
+      // is found it is cached, so this only runs until the first success
+      throw withCause(
+          lookupFailure(
+              this.regionLookup,
+              String.format(
+                  "No AWS region configured for Bedrock model %s: set modelConfig.region in the"
+                      + " embedding model catalog, or AWS_REGION in mongot's environment. Cause:"
+                      + " %s",
+                  this.catalogModelName, e.getMessage())),
+          e);
     }
   }
 
@@ -663,8 +753,7 @@ public class BedrockClient implements ClientInterface {
       return new EmbeddingProviderTransientException(message, reason);
     }
     Instant now = this.clock.instant();
-    Instant since =
-        lookup.failingSince.updateAndGet(previous -> previous == null ? now : previous);
+    Instant since = lookup.failingSince.updateAndGet(previous -> previous == null ? now : previous);
     if (Duration.between(since, now).compareTo(DEFAULT_CHAIN_GRACE) < 0) {
       return new EmbeddingProviderTransientException(message, reason);
     }
@@ -697,16 +786,30 @@ public class BedrockClient implements ClientInterface {
       this.credentialsLookup.succeeded();
       return credentials;
     } catch (RuntimeException e) {
-      // the SDK throws SdkClientException listing why each provider in the chain came up empty
-      throw lookupFailure(
-          this.credentialsLookup,
-          String.format(
-              "No AWS credentials found for Bedrock model %s: set credentials.accessKeyId and"
-                  + " credentials.secretAccessKey (or credentials.apiKey) in the embedding model"
-                  + " catalog, or give mongot an IAM role / AWS_ACCESS_KEY_ID and"
-                  + " AWS_SECRET_ACCESS_KEY in its environment. Cause: %s",
-              this.catalogModelName, e.getMessage()));
+      // the SDK throws SdkClientException listing why each provider in the chain came up empty;
+      // after a success, the provider that worked failed to refresh: an outage, not missing config
+      String message =
+          this.credentialsLookup.succeededOnce
+              ? String.format(
+                  "AWS credential lookup for Bedrock model %s failed after it had worked (e.g."
+                      + " instance metadata or the container credentials endpoint is"
+                      + " unavailable); retrying. Cause: %s",
+                  this.catalogModelName, e.getMessage())
+              : String.format(
+                  "No AWS credentials found for Bedrock model %s: set credentials.accessKeyId and"
+                      + " credentials.secretAccessKey (or credentials.apiKey) in the embedding"
+                      + " model catalog, or give mongot an IAM role / AWS_ACCESS_KEY_ID and"
+                      + " AWS_SECRET_ACCESS_KEY in its environment. Cause: %s",
+                  this.catalogModelName, e.getMessage());
+      throw withCause(lookupFailure(this.credentialsLookup, message), e);
     }
+  }
+
+  /** Keeps the SDK's exception, whose own cause and stack the message alone would lose. */
+  private static RuntimeException withCause(RuntimeException failure, Exception cause) {
+    // the provider exceptions have no constructor taking both a message and a cause
+    failure.initCause(cause);
+    return failure;
   }
 
   private HttpRequest buildRequest(
@@ -731,10 +834,25 @@ public class BedrockClient implements ClientInterface {
             .header("Authorization", "Bearer " + target.apiKey().orElseThrow());
       }
     } catch (IllegalArgumentException e) {
-      // the JDK's message can echo the offending header value (a key or token): don't attach it
+      // The JDK's message can echo the offending header value (a key or token), so neither it nor
+      // the exception is kept; the secret key and the body never go into a header, so it's one of
+      // these values.
+      LOG.debug(
+          "Bedrock request header rejected for model {}: {} at {}",
+          this.catalogModelName,
+          e.getClass().getName(),
+          e.getStackTrace().length > 0 ? e.getStackTrace()[0] : "unknown location");
+      String suspects =
+          target.credentials().isEmpty()
+              ? "credentials.apiKey"
+              : target.refreshableCredentials()
+                  ? "the access key id or session token from the AWS default credential chain"
+                  : "credentials.accessKeyId or credentials.sessionToken";
       throw new EmbeddingProviderNonTransientException(
-          "Invalid Bedrock request: check the configured credentials for stray whitespace or"
-              + " control characters");
+          String.format(
+              "Invalid Bedrock request for model %s: %s contains whitespace or control"
+                  + " characters that an HTTP header can't carry",
+              this.catalogModelName, suspects));
     }
     return builder.POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
   }
@@ -876,6 +994,25 @@ public class BedrockClient implements ClientInterface {
   /** One input's outcome plus the tokens Bedrock counted for it. */
   private record Embedded(VectorOrError result, int inputTokens) {}
 
+  /**
+   * The response's media type for a message that can reach {@code $vectorSearch} users: the header
+   * is endpoint-controlled text, so only a plain {@code type/subtype} is kept, without parameters.
+   */
+  private static String mediaType(HttpResponse<String> response, List<String> secrets) {
+    Optional<String> header = response.headers().firstValue("Content-Type");
+    if (header.isEmpty()) {
+      return "none";
+    }
+    // a redacted secret leaves '<' and '>', which fail the check below
+    String type = redact(header.get().split(";", 2)[0].trim(), secrets);
+    boolean plain =
+        type.length() <= 64
+            && type.indexOf('/') > 0
+            && type.indexOf('/') == type.lastIndexOf('/')
+            && type.chars().allMatch(c -> Character.isLetterOrDigit(c) || "/.+-".indexOf(c) >= 0);
+    return plain ? type : "unrecognized";
+  }
+
   private Embedded toResult(
       HttpResponse<String> response,
       EmbeddingRequestContext context,
@@ -891,8 +1028,16 @@ public class BedrockClient implements ClientInterface {
     try {
       embedResponse = BedrockApiSchema.decodeTitanResponse(response.body());
     } catch (BedrockApiSchema.MalformedResponseException e) {
-      throw new EmbeddingProviderTransientException(
-          e, EmbeddingProviderTransientException.Reason.RESPONSE_PARSE_ERROR);
+      // a proxy or a wrong providerEndpoint answering 200 looks like this; the endpoint itself
+      // stays out, since the message can reach $vectorSearch users
+      throw withCause(
+          new EmbeddingProviderTransientException(
+              String.format(
+                  "Bedrock answer for model %s is not a Titan embedding response (HTTP %d,"
+                      + " Content-Type %s): %s; check providerEndpoint",
+                  this.catalogModelName, statusCode, mediaType(response, secrets), e.getMessage()),
+              EmbeddingProviderTransientException.Reason.RESPONSE_PARSE_ERROR),
+          e);
     }
     int expectedDimensions = context.outputDimension();
     int actualDimensions = embedResponse.embedding().numDimensions();
@@ -922,11 +1067,18 @@ public class BedrockClient implements ClientInterface {
     Optional<Integer> httpStatus = Optional.of(statusCode);
     // e.g. "ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/"
     String errorType = response.headers().firstValue("x-amzn-errortype").orElse("");
-    String detail =
+    // Exception messages reach $vectorSearch users and the index status, so they carry only the
+    // status and the error type's name. Bedrock's answer can name the AWS account, role and
+    // instance (an access-denied body quotes the caller's ARN), so it only goes to the log.
+    String typeName = errorType.split(":", 2)[0];
+    String status =
+        ERROR_TYPE_NAME.matcher(typeName).matches()
+            ? String.format("HTTP %d %s", statusCode, typeName)
+            : String.format("HTTP %d", statusCode);
+    String answer =
         String.format(
-            "HTTP %d%s. Response body: %s",
-            statusCode,
-            errorType.isEmpty() ? "" : " " + errorType.split(":", 2)[0],
+            "%s. Response body: %s",
+            status,
             StringUtils.abbreviate(
                 redact(response.body(), secrets), MAX_LOGGED_RESPONSE_BODY_LENGTH));
 
@@ -934,7 +1086,6 @@ public class BedrockClient implements ClientInterface {
     if (statusCode == 429
         || errorType.startsWith("ThrottlingException")
         || errorType.startsWith("ServiceQuotaExceededException")) {
-      // the exception text reaches the user, so the provider's answer only goes to the log
       long throttled = this.unloggedThrottles.incrementAndGet();
       if (dueForLog(this.lastThrottleLogEpochMs)) {
         this.unloggedThrottles.addAndGet(-throttled);
@@ -942,26 +1093,43 @@ public class BedrockClient implements ClientInterface {
             "Bedrock throttled {} request(s) for model {} since the last report, latest: {}",
             throttled,
             this.catalogModelName,
-            detail);
+            answer);
       }
       throw new EmbeddingProviderRateLimitException(
           "Embedding provider rate limit exceeded, retry later");
     }
-    if (statusCode == 400 && rejectsModelId(response.body())) {
+    boolean unknownModel = statusCode == 400 && rejectsModelId(response.body());
+    Optional<TooLong> tooLong =
+        statusCode == 400 && !unknownModel ? rejectedInputSize(response.body()) : Optional.empty();
+    // A too-long text is summarized by reportTooLongTexts. A 400 that fails the index must not wait
+    // behind a per-text one with the same status and error type, so 400s are logged by outcome.
+    if (tooLong.isEmpty()) {
+      logErrorAnswer(
+          statusCode != 400
+              ? status
+              : status + (unknownModel ? " (unknown model)" : " (rejected request)"),
+          answer);
+    }
+    String detail = status + "; Bedrock's answer is in the mongot log";
+    if (unknownModel) {
       // An unknown model id is a 400 as well, not a 404. Every text would get the same answer, and
       // as per-input errors they'd leave the index built but empty.
       this.invalidRequestCounter.increment();
       throw new EmbeddingProviderNonTransientException(
           "Bedrock does not know the model (" + detail + "): check modelId and region");
     }
-    Optional<TooLong> tooLong =
-        statusCode == 400 ? rejectedInputSize(response.body()) : Optional.empty();
     if (tooLong.isPresent()) {
       // only this text is too long, the rest of the batch is fine; reportTooLongTexts logs it
       this.invalidRequestCounter.increment();
       noteTooLong(tooLong.get(), context);
       return new VectorOrError(
-          "Got invalid request, fail fast and give up retries (" + detail + ")");
+          tooLong.get() == TooLong.TOKENS
+              ? String.format(
+                  "Text is over the %d-token limit of Amazon Titan Text Embeddings V2 (%s)",
+                  BedrockApiSchema.TITAN_MAX_INPUT_TOKENS, status)
+              : String.format(
+                  "Text is over the %d-character limit of Amazon Titan Text Embeddings V2 (%s)",
+                  BedrockApiSchema.TITAN_MAX_INPUT_CHARACTERS, status));
     }
     if (statusCode == 400) {
       // Anything else is about the request itself (a non-Titan-V2 model, unsupported throughput
@@ -1051,17 +1219,45 @@ public class BedrockClient implements ClientInterface {
 
   /**
    * Strip credentials from provider text. A signature-mismatch response quotes the canonical
-   * request, session token included.
+   * request, session token included. The text is JSON, which may escape characters a secret
+   * contains (a session token's '/', '+' or '='), so the secrets are matched in the text as given
+   * and again after its JSON escapes are decoded; the first pass catches a secret that itself holds
+   * a backslash sequence, which decoding would change.
    */
   @VisibleForTesting
   static String redact(String message, List<String> secrets) {
-    @Var String redacted = message;
+    return replaceSecrets(decodeJsonEscapes(replaceSecrets(message, secrets)), secrets);
+  }
+
+  private static String replaceSecrets(String text, List<String> secrets) {
+    @Var String redacted = text;
     for (String secret : secrets) {
       if (!secret.isEmpty()) {
         redacted = redacted.replace(secret, REDACTED);
       }
     }
     return redacted;
+  }
+
+  /**
+   * Decodes the JSON escapes of a slash, a quote, a backslash, and of printable characters given as
+   * a hex code. Escaped control characters, such as a newline, stay escaped so the text remains one
+   * log line.
+   */
+  private static String decodeJsonEscapes(String text) {
+    return JSON_ESCAPE
+        .matcher(text)
+        .replaceAll(
+            escape -> {
+              String sequence = escape.group(1);
+              if (sequence.length() == 1) {
+                return Matcher.quoteReplacement(sequence);
+              }
+              char decoded = (char) Integer.parseInt(sequence.substring(1), 16);
+              return decoded < 0x20 || decoded == 0x7f
+                  ? Matcher.quoteReplacement(escape.group())
+                  : Matcher.quoteReplacement(String.valueOf(decoded));
+            });
   }
 
   private static HttpClient newHttpClient() {
@@ -1116,6 +1312,11 @@ public class BedrockClient implements ClientInterface {
       Thread.currentThread().interrupt();
       previous.shutdownNow();
     }
+  }
+
+  @VisibleForTesting
+  int availableInFlightPermitsForTesting() {
+    return this.inFlight.availablePermits();
   }
 
   @VisibleForTesting

@@ -18,6 +18,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Stream;
 import org.bson.BsonDocument;
 
 public class EmbeddingServiceConfig implements DocumentEncodable {
@@ -48,12 +49,28 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
   }
 
   public static EmbeddingServiceConfig fromBson(DocumentParser parser) throws BsonParseException {
-    return new EmbeddingServiceConfig(
-        parser.getField(Fields.EMBEDDING_PROVIDER).unwrap(),
-        parser.getField(Fields.MODEL_NAME).unwrap(),
-        parser.getField(Fields.RPS_PER_PROVIDER).unwrap(),
-        parser.getField(Fields.EMBEDDING_CONFIG).unwrap(),
-        Set.copyOf(parser.getField(Fields.COMPATIBLE_MODELS).unwrap()));
+    EmbeddingServiceConfig config =
+        new EmbeddingServiceConfig(
+            parser.getField(Fields.EMBEDDING_PROVIDER).unwrap(),
+            parser.getField(Fields.MODEL_NAME).unwrap(),
+            parser.getField(Fields.RPS_PER_PROVIDER).unwrap(),
+            parser.getField(Fields.EMBEDDING_CONFIG).unwrap(),
+            Set.copyOf(parser.getField(Fields.COMPATIBLE_MODELS).unwrap()));
+    // Bedrock's modelId defaults to modelName, so a name that is another model's id would be
+    // invoked on every tier that leaves modelId out
+    if (config.embeddingProvider == EmbeddingProvider.AWS_BEDROCK
+        && BedrockApiSchema.namesOtherModel(config.modelName.trim())
+        && BedrockModelConfig.someTierDefaultsModelId(config.embeddingConfig)) {
+      return parser
+          .getContext()
+          .handleSemanticError(
+              "modelName "
+                  + config.modelName
+                  + " is used as the Bedrock model id because modelId is not set, and only"
+                  + " Amazon Titan Text Embeddings V2 (amazon.titan-embed-text-v2:0) is"
+                  + " supported: set modelId");
+    }
+    return config;
   }
 
   public final EmbeddingProvider embeddingProvider;
@@ -605,12 +622,17 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
     int getOutputDimensions();
 
     /**
-     * Configured output dimension, if any. Unlike {@link #getOutputDimensions()} it has no default,
-     * so callers can tell when the model declares none and fail instead of guessing a size.
+     * Output dimension an index on this model gets when it sets no {@code numDimensions}, if the
+     * model has one: the configured value, or a default the provider itself fixes (Bedrock's Titan
+     * default). Unlike {@link #getOutputDimensions()} it never falls back to a generic size, so
+     * callers can tell when there is none and fail instead of guessing.
      */
     Optional<Integer> getConfiguredOutputDimensions();
 
-    /** The configured provider-side quantization, if any. */
+    /**
+     * Provider-side quantization an index on this model gets by default, if any: the configured
+     * one, or the only one the provider supports (Bedrock: float).
+     */
     Optional<VectorAutoEmbedQuantization> getConfiguredQuantization();
 
     /**
@@ -1231,8 +1253,11 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
         Optional<Integer> batchTokenLimit,
         Optional<VectorAutoEmbedQuantization> quantization,
         Optional<Boolean> normalize) {
-      this.modelId = modelId;
-      this.region = region;
+      // blank reads as unset everywhere, so a blank workload override inherits the base value
+      // instead of clearing it (unlike credentials, where blank is an error, a blank model id or
+      // region only falls back to a default the operator can see)
+      this.modelId = modelId.filter(id -> !id.isBlank());
+      this.region = region.filter(name -> !name.isBlank());
       this.outputDimensions = outputDimensions;
       this.batchSize = batchSize;
       this.batchTokenLimit = batchTokenLimit;
@@ -1248,6 +1273,36 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
     /** Bedrock model id to invoke, falling back to the (lowercased) catalog model name. */
     public String modelIdOrDefault(String catalogModelName) {
       return this.modelId.map(String::trim).filter(id -> !id.isEmpty()).orElse(catalogModelName);
+    }
+
+    /** Configured model id, if a non-blank one is set. */
+    public Optional<String> configuredModelId() {
+      return this.modelId.map(String::trim).filter(id -> !id.isEmpty());
+    }
+
+    /**
+     * Whether a workload tier of {@code config} ends up with no model id, so the client sends the
+     * catalog model name instead (see {@link #modelIdOrDefault}).
+     */
+    static boolean someTierDefaultsModelId(EmbeddingConfig config) {
+      Optional<String> base =
+          config.getModelConfigBase() instanceof BedrockModelConfig bedrock
+              ? bedrock.configuredModelId()
+              : Optional.empty();
+      return Stream.of(
+              config.getQueryParams(),
+              config.getChangeStreamParams(),
+              config.getCollectionScanParams())
+          .map(
+              params ->
+                  params
+                      .flatMap(workload -> workload.modelConfigOverride)
+                      .flatMap(
+                          override ->
+                              override instanceof BedrockModelConfig bedrock
+                                  ? bedrock.configuredModelId()
+                                  : Optional.empty()))
+          .anyMatch(override -> override.or(() -> base).isEmpty());
     }
 
     /** Configured region, if a non-blank one is set. */
@@ -1323,9 +1378,7 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
               parser.getField(HuggingFaceModelConfig.Fields.NORMALIZE).unwrap());
       if (config.outputDimensions.isPresent()
           && !BedrockApiSchema.TITAN_DIMENSIONS.contains(config.outputDimensions.get())) {
-        return parser
-            .getContext()
-            .handleSemanticError("outputDimensions must be 256, 512 or 1024");
+        return parser.getContext().handleSemanticError("outputDimensions must be 256, 512 or 1024");
       }
       // it becomes the default of every index on this model, and the client only does float
       if (config.quantization.isPresent()
@@ -1678,6 +1731,26 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
               parser.getField(Fields.SECRET_ACCESS_KEY).unwrap(),
               parser.getField(Fields.SESSION_TOKEN).unwrap(),
               parser.getField(Fields.API_KEY).unwrap());
+      // a blank field (e.g. an unset template variable) would read as unset and silently sign
+      // with the host's default-chain identity: leaving the fields out is the only way to ask
+      // for the default chain
+      Optional<String> blankField =
+          Stream.of(
+                  Map.entry(Fields.ACCESS_KEY_ID.getName(), credentials.accessKeyId),
+                  Map.entry(Fields.SECRET_ACCESS_KEY.getName(), credentials.secretAccessKey),
+                  Map.entry(Fields.SESSION_TOKEN.getName(), credentials.sessionToken),
+                  Map.entry(Fields.API_KEY.getName(), credentials.apiKey))
+              .filter(field -> field.getValue().filter(String::isBlank).isPresent())
+              .map(Map.Entry::getKey)
+              .findFirst();
+      if (blankField.isPresent()) {
+        return parser
+            .getContext()
+            .handleSemanticError(
+                blankField.get()
+                    + " is blank; leave the credential fields out to use the AWS default"
+                    + " credential chain");
+      }
       // half a key pair would silently fall back to the default chain and sign as someone else
       if (isSet(credentials.accessKeyId) != isSet(credentials.secretAccessKey)) {
         return parser
@@ -1742,8 +1815,9 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
 
     @Override
     public String getCredentialsUuID() {
-      // id for client-side rate limiting; the key id (not the secret) is enough to tell principals
-      // apart, and default-chain credentials share one bucket per model
+      // id for client-side rate limiting: the key id is enough to tell key pairs apart, so their
+      // secret is not used; an API key has no separate id, so it is hashed itself; default-chain
+      // credentials share one bucket per model
       String identity =
           hasApiKey()
               ? this.apiKey.orElseThrow()
