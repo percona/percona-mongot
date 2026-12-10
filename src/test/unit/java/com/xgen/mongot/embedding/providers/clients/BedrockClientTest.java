@@ -749,6 +749,59 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void invokeUri_endpointWithPathPrefix_keepsPortAndPrefix() {
+    assertEquals(
+        "https://proxy.example.com:8443/bedrock/model/m/invoke",
+        BedrockClient.invokeUri(Optional.of("https://proxy.example.com:8443/bedrock/"), "x", "m")
+            .toString());
+  }
+
+  @Test
+  public void invokeUri_endpointWithQuery_throws() {
+    // the route would land in the query and the request would go to the root path
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> BedrockClient.invokeUri(Optional.of("https://proxy.example.com/?a=1"), "x", "m"));
+  }
+
+  @Test
+  public void invokeUri_endpointWithFragment_throws() {
+    // the route would land in the fragment, which is never sent
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> BedrockClient.invokeUri(Optional.of("https://proxy.example.com/#a"), "x", "m"));
+  }
+
+  @Test
+  public void invokeUri_endpointWithUserInfo_throws() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            BedrockClient.invokeUri(
+                Optional.of("https://user:pass@proxy.example.com/"), "x", "m"));
+  }
+
+  @Test
+  public void embed_endpointWithQuery_nonTransientAndSendsNothing() throws Exception {
+    BedrockClient client =
+        newClient(
+            bedrockModel(
+                defaultModelConfig(),
+                staticKeys(),
+                Optional.of("https://bedrock-runtime.us-east-1.amazonaws.com/?a=1")));
+    HttpClient http = httpClientReturning(ok());
+    BedrockClient.injectHttpClient(client, http);
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("no query, fragment or user info"));
+    verify(http, never()).sendAsync(any(HttpRequest.class), anyBodyHandler());
+  }
+
+  @Test
   public void embed_normalizeForwardedOnlyWhenSet() throws Exception {
     EmbeddingModelConfig model =
         bedrockModel(

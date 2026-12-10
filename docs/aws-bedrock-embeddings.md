@@ -275,7 +275,8 @@ auto-embedding provider.
 ## Custom endpoints
 
 Set `providerEndpoint` to send requests to a host other than the public regional
-endpoint. It must be a full `https://` (or `http://`) URL; a bare host name is rejected.
+endpoint. It must be a full `https://` (or `http://`) URL; a bare host name, or a URL with
+a query (`?…`), a fragment (`#…`) or user info (`user@host`), is rejected.
 mongot appends `/model/{modelId}/invoke` to it, keeping any port or path prefix:
 
 - **VPC interface endpoint** (AWS PrivateLink):

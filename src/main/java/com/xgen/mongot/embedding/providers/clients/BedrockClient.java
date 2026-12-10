@@ -590,7 +590,8 @@ public class BedrockClient implements ClientInterface {
     } catch (IllegalArgumentException e) {
       throw new EmbeddingProviderNonTransientException(
           String.format(
-              "Invalid Bedrock endpoint for model %s: providerEndpoint must be a full URL such as"
+              "Invalid Bedrock endpoint for model %s: providerEndpoint must be a full URL with"
+                  + " no query, fragment or user info, such as"
                   + " https://bedrock-runtime.us-east-1.amazonaws.com; also check region and"
                   + " modelId",
               this.catalogModelName));
@@ -615,16 +616,23 @@ public class BedrockClient implements ClientInterface {
         endpoint
             .map(url -> url.replaceAll("/+$", ""))
             .orElseGet(() -> "https://bedrock-runtime." + region + ".amazonaws.com");
-    // model ids carry ':' and ARNs carry '/', both of which must be escaped in the path
-    URI uri = URI.create(base + "/model/" + SdkHttpUtils.urlEncode(modelId) + "/invoke");
+    URI baseUri = URI.create(base);
     // "host:port" without a scheme parses fine, as scheme "host", and only fails inside the JDK
     // client
-    String scheme = uri.getScheme();
-    if (uri.getHost() == null
+    String scheme = baseUri.getScheme();
+    if (baseUri.getHost() == null
         || !("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))) {
       throw new IllegalArgumentException("not an absolute http(s) URL");
     }
-    return uri;
+    // the route is appended to the path: a query or fragment would swallow it, and user info
+    // has no place in a request signed or authorized by other means
+    if (baseUri.getRawQuery() != null
+        || baseUri.getRawFragment() != null
+        || baseUri.getRawUserInfo() != null) {
+      throw new IllegalArgumentException("query, fragment or user info in the endpoint");
+    }
+    // model ids carry ':' and ARNs carry '/', both of which must be escaped in the path
+    return URI.create(base + "/model/" + SdkHttpUtils.urlEncode(modelId) + "/invoke");
   }
 
   private String resolveDefaultRegion() {
