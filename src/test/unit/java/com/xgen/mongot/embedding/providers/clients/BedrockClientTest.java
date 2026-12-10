@@ -22,6 +22,7 @@ import com.xgen.mongot.embedding.VectorOrError;
 import com.xgen.mongot.embedding.exceptions.EmbeddingProviderNonTransientException;
 import com.xgen.mongot.embedding.exceptions.EmbeddingProviderRateLimitException;
 import com.xgen.mongot.embedding.exceptions.EmbeddingProviderTransientException;
+import com.xgen.mongot.embedding.providers.configs.BedrockApiSchema;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingModelConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.BedrockEmbeddingCredentials;
@@ -1547,6 +1548,58 @@ public class BedrockClientTest {
             () -> client.embed(List.of("hello"), context(DIMS)));
 
     assertEquals(EmbeddingProviderTransientException.Reason.RESPONSE_PARSE_ERROR, e.getReason());
+    assertTrue(e.getMessage(), e.getMessage().contains("model titan-embed-text-v2"));
+    assertTrue(e.getMessage(), e.getMessage().contains("HTTP 200, Content-Type none"));
+    assertTrue(e.getMessage(), e.getMessage().contains("check providerEndpoint"));
+    assertTrue(
+        String.valueOf(e.getCause()),
+        e.getCause() instanceof BedrockApiSchema.MalformedResponseException);
+  }
+
+  @Test
+  public void embed_malformedOkBody_keepsOnlyPlainMediaType() throws Exception {
+    BedrockClient client = newClient(bedrockModel(apiKey(API_KEY)));
+    HttpResponse<String> answer = mock(HttpResponse.class);
+    doReturn(200).when(answer).statusCode();
+    doReturn("<html>proxy</html>").when(answer).body();
+    doReturn(
+            HttpHeaders.of(
+                Map.of("Content-Type", List.of("text/html; charset=utf-8; echo=" + API_KEY)),
+                (name, value) -> true))
+        .when(answer)
+        .headers();
+    BedrockClient.injectHttpClient(client, httpClientReturning(answer));
+
+    EmbeddingProviderTransientException e =
+        assertThrows(
+            EmbeddingProviderTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("Content-Type text/html)"));
+    assertFalse(e.getMessage(), e.getMessage().contains(API_KEY));
+  }
+
+  @Test
+  public void embed_malformedOkBody_secretAsMediaType_unrecognized() throws Exception {
+    // a session token has '/' and '+', so it could pass for type/subtype if it weren't redacted
+    BedrockClient client = newClient(bedrockModel(sessionKeys()));
+    HttpResponse<String> answer = mock(HttpResponse.class);
+    doReturn(200).when(answer).statusCode();
+    doReturn("<html>proxy</html>").when(answer).body();
+    doReturn(
+            HttpHeaders.of(
+                Map.of("Content-Type", List.of(SECRET_KEY)), (name, value) -> true))
+        .when(answer)
+        .headers();
+    BedrockClient.injectHttpClient(client, httpClientReturning(answer));
+
+    EmbeddingProviderTransientException e =
+        assertThrows(
+            EmbeddingProviderTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("Content-Type unrecognized"));
+    assertFalse(e.getMessage(), e.getMessage().contains("K7MDENG"));
   }
 
   @Test

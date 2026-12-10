@@ -742,7 +742,7 @@ public class BedrockClient implements ClientInterface {
   }
 
   /** Keeps the SDK's exception, whose own cause and stack the message alone would lose. */
-  private static RuntimeException withCause(RuntimeException failure, RuntimeException cause) {
+  private static RuntimeException withCause(RuntimeException failure, Exception cause) {
     // the provider exceptions have no constructor taking both a message and a cause
     failure.initCause(cause);
     return failure;
@@ -915,6 +915,25 @@ public class BedrockClient implements ClientInterface {
   /** One input's outcome plus the tokens Bedrock counted for it. */
   private record Embedded(VectorOrError result, int inputTokens) {}
 
+  /**
+   * The response's media type for a message that can reach {@code $vectorSearch} users: the header
+   * is endpoint-controlled text, so only a plain {@code type/subtype} is kept, without parameters.
+   */
+  private static String mediaType(HttpResponse<String> response, List<String> secrets) {
+    Optional<String> header = response.headers().firstValue("Content-Type");
+    if (header.isEmpty()) {
+      return "none";
+    }
+    // a redacted secret leaves '<' and '>', which fail the check below
+    String type = redact(header.get().split(";", 2)[0].trim(), secrets);
+    boolean plain =
+        type.length() <= 64
+            && type.indexOf('/') > 0
+            && type.indexOf('/') == type.lastIndexOf('/')
+            && type.chars().allMatch(c -> Character.isLetterOrDigit(c) || "/.+-".indexOf(c) >= 0);
+    return plain ? type : "unrecognized";
+  }
+
   private Embedded toResult(
       HttpResponse<String> response,
       EmbeddingRequestContext context,
@@ -930,8 +949,19 @@ public class BedrockClient implements ClientInterface {
     try {
       embedResponse = BedrockApiSchema.decodeTitanResponse(response.body());
     } catch (BedrockApiSchema.MalformedResponseException e) {
-      throw new EmbeddingProviderTransientException(
-          e, EmbeddingProviderTransientException.Reason.RESPONSE_PARSE_ERROR);
+      // a proxy or a wrong providerEndpoint answering 200 looks like this; the endpoint itself
+      // stays out, since the message can reach $vectorSearch users
+      throw withCause(
+          new EmbeddingProviderTransientException(
+              String.format(
+                  "Bedrock answer for model %s is not a Titan embedding response (HTTP %d,"
+                      + " Content-Type %s): %s; check providerEndpoint",
+                  this.catalogModelName,
+                  statusCode,
+                  mediaType(response, secrets),
+                  e.getMessage()),
+              EmbeddingProviderTransientException.Reason.RESPONSE_PARSE_ERROR),
+          e);
     }
     int expectedDimensions = context.outputDimension();
     int actualDimensions = embedResponse.embedding().numDimensions();
