@@ -143,10 +143,11 @@ a region that doesn't exist, so it goes by the name:
   as it lasts and the index waits at its checkpoint. The one exception is `ap-east-1`,
   which has no Bedrock host at all; the error message says so, but the index keeps waiting
   rather than failing.
-- Any other name, such as a typo (`eu-centrl-1`), a region newer than the SDK, or a China
-  or ISO region, or a European Sovereign Cloud region such as `eusc-de-east-1` (their hosts
-  may not be under `amazonaws.com`; use `providerEndpoint`): retried
-  for 5 minutes, then the index fails with `Cannot resolve bedrock-runtime.… for Bedrock
+- Any other name, such as a typo (`eu-centrl-1`), a region newer than the SDK (the bundled
+  SDK 2.22.9 doesn't know `mx-central-1`, `ap-southeast-5` or `ap-southeast-7`, among
+  others), or a China or ISO region, or a European Sovereign Cloud region such as
+  `eusc-de-east-1` (their hosts may not be under `amazonaws.com`; use `providerEndpoint`):
+  retried for 5 minutes, then the index fails with `Cannot resolve bedrock-runtime.… for Bedrock
   model …: check that region … exists`. If the host has answered since mongot started,
   the failure is treated as an outage instead. That memory doesn't survive a restart, so a
   DNS outage longer than 5 minutes right after a restart fails indexes on such a region.
