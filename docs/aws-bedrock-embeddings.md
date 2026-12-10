@@ -352,7 +352,7 @@ Client metrics (prefix `embeddingClient`, tagged `provider`, `canonicalModel` an
 | `embeddingProviderErrors` | Failed batch attempts that will be retried: throttling, timeouts, 5xx, network errors. Tags `exceptionType`, `reason` (e.g. `rate_limit_exceeded`, `http_non_ok_status`, `http_io_exception`), `errorCode` (HTTP status, `429` for throttling, `408` for timeouts, `none` without one) and `rebatchAttempt`. Failed credentials and region lookups show up as `reason="unknown"`, `errorCode="none"`; a Bedrock host that doesn't resolve as `reason="http_io_exception"`, `errorCode="none"`. Same name and tags as the Voyage counter. |
 | `inputTooLongCounter` | Texts over Titan's limits, by `limit`: `characters` (not sent) or `tokens` (rejected by Bedrock). See [Long texts](#long-texts). |
 | `invalidRequestCounter` | Requests rejected for non-retryable reasons (4xx). |
-| `inputTokenDistribution` | Tokens Bedrock counted (`inputTextTokenCount`) per batch. |
+| `inputTokenDistribution` | Tokens Bedrock counted (`inputTextTokenCount`) per batch, including the requests that succeeded in a batch that failed and is retried. |
 
 `failedRequestsByReason` (tagged `provider`, `canonicalModel`, `workload`, `reason`)
 counts embedding calls that still failed after all retries. For Bedrock, failures that

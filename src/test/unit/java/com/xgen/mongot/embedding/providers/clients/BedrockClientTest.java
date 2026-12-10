@@ -916,6 +916,39 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_partlyThrottledBatch_recordsTokensOfSucceededRequests() throws Exception {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    BedrockClient client =
+        newClient(
+            bedrockModel(staticKeys()),
+            BedrockClientTest::noDefaultCredentials,
+            BedrockClientTest::noDefaultRegion,
+            registry);
+    BedrockClient.injectHttpClient(
+        client,
+        httpClient(
+            text ->
+                CompletableFuture.completedFuture(
+                    text.equals("throttled")
+                        ? response(429, "{}", "ThrottlingException")
+                        : ok())));
+
+    assertThrows(
+        EmbeddingProviderRateLimitException.class,
+        () -> client.embed(List.of("one", "throttled"), context(DIMS)));
+
+    DistributionSummary summary =
+        registry.getMeters().stream()
+            .filter(meter -> meter.getId().getName().endsWith("inputTokenDistribution"))
+            .map(DistributionSummary.class::cast)
+            .findFirst()
+            .orElseThrow();
+    // "one" was billed although the batch failed and will be retried whole
+    assertEquals(1, summary.count());
+    assertEquals(4.0, summary.totalAmount(), 1e-9);
+  }
+
+  @Test
   public void embed_nonFloatQuantization_nonTransient() throws Exception {
     BedrockClient client = clientReturning(ok());
     EmbeddingRequestContext binary =

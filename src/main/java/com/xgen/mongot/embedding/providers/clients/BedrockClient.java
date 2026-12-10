@@ -398,15 +398,16 @@ public class BedrockClient implements ClientInterface {
             first.getMessage());
       }
     }
+    // the requests that succeeded are billed even when others failed and the batch is retried
+    if (inputTokens > 0) {
+      this.inputTokenDistribution.record(inputTokens);
+    }
     // a non-transient failure (bad credentials, unknown model) won't get better on retry
     if (nonTransient.isPresent()) {
       throw nonTransient.get();
     }
     if (transientFailure.isPresent()) {
       throw transientFailure.get();
-    }
-    if (inputTokens > 0) {
-      this.inputTokenDistribution.record(inputTokens);
     }
     return results;
   }
