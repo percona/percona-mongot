@@ -66,6 +66,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1661,7 +1662,16 @@ public class BedrockClientTest {
   @Test
   public void embed_mixedFailures_nonTransientWinsAndAllRequestsAreAwaited() throws Exception {
     BedrockClient client = newClient(bedrockModel(staticKeys()));
-    CompletableFuture<HttpResponse<String>> slow = new CompletableFuture<>();
+    // answers only once the batch waits for it, which is after both failures were seen; a batch
+    // that gave up early would leave it pending or cancel it
+    CompletableFuture<HttpResponse<String>> slow =
+        new CompletableFuture<>() {
+          @Override
+          public HttpResponse<String> get() throws InterruptedException, ExecutionException {
+            complete(ok());
+            return super.get();
+          }
+        };
     HttpClient http =
         httpClient(
             text ->
@@ -1675,14 +1685,13 @@ public class BedrockClientTest {
                   default -> slow;
                 });
     BedrockClient.injectHttpClient(client, http);
-    // the slow request finishes after the failures were seen
-    CompletableFuture.delayedExecutor(100, TimeUnit.MILLISECONDS)
-        .execute(() -> slow.complete(ok()));
 
     assertThrows(
         EmbeddingProviderNonTransientException.class,
         () -> client.embed(List.of("throttled", "denied", "slow"), context(DIMS)));
 
+    // a cancelled future counts as done, so check it completed normally
+    assertFalse("the batch must not cancel requests it can wait for", slow.isCancelled());
     assertTrue("the batch must wait for every request before failing", slow.isDone());
   }
 
