@@ -1867,6 +1867,25 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_sendAsyncThrowsMidBatch_cancelsRequestsAlreadySent() throws Exception {
+    BedrockClient client = newClient(bedrockModel(staticKeys()));
+    CompletableFuture<HttpResponse<String>> first = new CompletableFuture<>();
+    HttpClient http = mock(HttpClient.class);
+    doReturn(first)
+        .doThrow(new IllegalStateException("unexpected"))
+        .when(http)
+        .sendAsync(any(HttpRequest.class), anyBodyHandler());
+    doReturn(true).when(http).awaitTermination(any(Duration.class));
+    BedrockClient.injectHttpClient(client, http);
+
+    assertThrows(
+        IllegalStateException.class, () -> client.embed(List.of("one", "two"), context(DIMS)));
+
+    // left running, it would keep its permit and the provider's quota
+    assertTrue(first.isCancelled());
+  }
+
+  @Test
   public void embed_interruptedWhileWaiting_cancelsBatchAndRestoresInterruptFlag()
       throws Exception {
     BedrockClient client = newClient(bedrockModel(staticKeys()));
@@ -1927,10 +1946,12 @@ public class BedrockClientTest {
   @Test(timeout = 30_000)
   public void embed_sendAsyncThrows_doesNotLeakInFlightPermits() throws Exception {
     BedrockClient client = newClient(bedrockModel(staticKeys()));
+    // the JDK client answers a shut-down client with a failed future; a throw from sendAsync is
+    // a programming error, which must still give the permit back
     HttpClient broken = mock(HttpClient.class);
     doAnswer(
             invocation -> {
-              throw new IllegalStateException("client is shut down");
+              throw new IllegalStateException("unexpected");
             })
         .when(broken)
         .sendAsync(any(HttpRequest.class), anyBodyHandler());

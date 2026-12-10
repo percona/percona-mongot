@@ -339,9 +339,20 @@ public class BedrockClient implements ClientInterface {
         cancelAll(pending);
         throw e;
       }
-      // read it per request: another thread may have renewed it while this one waited
-      HttpClient client = this.httpClient;
-      pending.add(Optional.of(new Sent(send(client, request), client)));
+      // Read the client per request, since another thread may have renewed it while this one
+      // waited, and send under the renewal lock: a client replaced between the read and the send
+      // would already be shutting down and fail the request.
+      Sent sent;
+      try {
+        synchronized (this) {
+          HttpClient client = this.httpClient;
+          sent = new Sent(send(client, request), client);
+        }
+      } catch (RuntimeException e) {
+        cancelAll(pending);
+        throw e;
+      }
+      pending.add(Optional.of(sent));
     }
 
     // Wait for every request before failing: a batch is retried as a whole, and bailing out on the
