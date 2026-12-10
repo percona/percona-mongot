@@ -811,6 +811,34 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_onlyEmptyAndTooLongInputs_answersWithoutAwsLookup() throws Exception {
+    // no region and the default chains: noDefaultCredentials and noDefaultRegion fail the test if
+    // either is consulted
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    EmbeddingModelConfig model =
+        bedrockModel(
+            modelConfig(Optional.of(MODEL_ID), Optional.empty(), Optional.empty()),
+            BedrockEmbeddingCredentials.defaultChain(),
+            Optional.empty());
+    BedrockClient client =
+        newClient(
+            model,
+            BedrockClientTest::noDefaultCredentials,
+            BedrockClientTest::noDefaultRegion,
+            registry);
+    HttpClient http = httpClientReturning(ok());
+    BedrockClient.injectHttpClient(client, http);
+
+    List<VectorOrError> results = client.embed(List.of("", "a".repeat(50_001)), context(DIMS));
+
+    assertEquals(VectorOrError.EMPTY_INPUT_ERROR, results.get(0));
+    String error = results.get(1).errorMessage.orElseThrow();
+    assertTrue(error, error.contains("50001 characters"));
+    assertEquals(1.0, count(registry, "inputTooLongCounter", "limit", "characters"), 0);
+    verify(http, never()).sendAsync(any(HttpRequest.class), anyBodyHandler());
+  }
+
+  @Test
   public void embed_recordsBilledInputTokens() throws Exception {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     BedrockClient client =

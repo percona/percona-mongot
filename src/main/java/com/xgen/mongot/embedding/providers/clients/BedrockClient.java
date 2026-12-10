@@ -291,9 +291,12 @@ public class BedrockClient implements ClientInterface {
                   + " numDimensions",
               this.catalogModelName, context.outputDimension()));
     }
-    // Titan rejects empty strings: skip them and back-fill EMPTY_INPUT_ERROR
-    if (inputs.stream().allMatch(String::isEmpty)) {
-      return inputs.stream().map(ignored -> VectorOrError.EMPTY_INPUT_ERROR).toList();
+    // Titan rejects empty and over-long texts: answer those before any AWS lookup, so a batch of
+    // only such texts needs no credentials or region
+    List<Optional<VectorOrError>> answeredLocally =
+        inputs.stream().map(input -> answerLocally(input, context)).toList();
+    if (answeredLocally.stream().allMatch(Optional::isPresent)) {
+      return answeredLocally.stream().map(Optional::orElseThrow).toList();
     }
 
     RequestConfig config = this.requestConfig;
@@ -309,16 +312,14 @@ public class BedrockClient implements ClientInterface {
         context.collectionName());
 
     renewHttpClientIfStale();
-    // inputs that get no request keep their answer here
-    List<Optional<VectorOrError>> answeredLocally = new ArrayList<>(inputs.size());
     List<Optional<Sent>> pending = new ArrayList<>(inputs.size());
-    for (String input : inputs) {
-      Optional<VectorOrError> local = answerLocally(input, context);
-      answeredLocally.add(local);
-      if (local.isPresent()) {
+    for (int i = 0; i < inputs.size(); i++) {
+      // inputs answered locally get no request
+      if (answeredLocally.get(i).isPresent()) {
         pending.add(Optional.empty());
         continue;
       }
+      String input = inputs.get(i);
       try {
         this.inFlight.acquire();
       } catch (InterruptedException e) {
