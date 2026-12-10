@@ -18,6 +18,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Stream;
 import org.bson.BsonDocument;
 
 public class EmbeddingServiceConfig implements DocumentEncodable {
@@ -1678,6 +1679,26 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
               parser.getField(Fields.SECRET_ACCESS_KEY).unwrap(),
               parser.getField(Fields.SESSION_TOKEN).unwrap(),
               parser.getField(Fields.API_KEY).unwrap());
+      // a blank field (e.g. an unset template variable) would read as unset and silently sign
+      // with the host's default-chain identity: leaving the fields out is the only way to ask
+      // for the default chain
+      Optional<String> blankField =
+          Stream.of(
+                  Map.entry(Fields.ACCESS_KEY_ID.getName(), credentials.accessKeyId),
+                  Map.entry(Fields.SECRET_ACCESS_KEY.getName(), credentials.secretAccessKey),
+                  Map.entry(Fields.SESSION_TOKEN.getName(), credentials.sessionToken),
+                  Map.entry(Fields.API_KEY.getName(), credentials.apiKey))
+              .filter(field -> field.getValue().filter(String::isBlank).isPresent())
+              .map(Map.Entry::getKey)
+              .findFirst();
+      if (blankField.isPresent()) {
+        return parser
+            .getContext()
+            .handleSemanticError(
+                blankField.get()
+                    + " is blank; leave the credential fields out to use the AWS default"
+                    + " credential chain");
+      }
       // half a key pair would silently fall back to the default chain and sign as someone else
       if (isSet(credentials.accessKeyId) != isSet(credentials.secretAccessKey)) {
         return parser

@@ -1,5 +1,6 @@
 package com.xgen.mongot.embedding.providers.config;
 
+import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
@@ -121,6 +122,41 @@ public class EmbeddingConfigFactoryTest {
       assertThrows(
           json, BsonParseException.class, () -> credentials(tagged("AWS_BEDROCK", json)));
     }
+  }
+
+  @Test
+  public void getCredentials_bedrockBlankApiKey_throwsInsteadOfUsingDefaultChain() {
+    BsonParseException e =
+        assertThrows(
+            BsonParseException.class,
+            () -> credentials(tagged("AWS_BEDROCK", "{apiKey: ''}")));
+
+    assertThat(e).hasMessageThat().contains("apiKey is blank");
+  }
+
+  @Test
+  public void getCredentials_bedrockBlankKeyPair_throwsInsteadOfUsingDefaultChain() {
+    BsonParseException e =
+        assertThrows(
+            BsonParseException.class,
+            () ->
+                credentials(tagged("AWS_BEDROCK", "{accessKeyId: '', secretAccessKey: ' '}")));
+
+    assertThat(e).hasMessageThat().contains("accessKeyId is blank");
+  }
+
+  @Test
+  public void getCredentials_bedrockBlankSessionToken_throws() {
+    BsonParseException e =
+        assertThrows(
+            BsonParseException.class,
+            () ->
+                credentials(
+                    tagged(
+                        "AWS_BEDROCK",
+                        "{accessKeyId: 'AKID', secretAccessKey: 'secret', sessionToken: ''}")));
+
+    assertThat(e).hasMessageThat().contains("sessionToken is blank");
   }
 
   @Test

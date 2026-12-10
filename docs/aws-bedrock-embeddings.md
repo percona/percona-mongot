@@ -70,6 +70,10 @@ Exactly one of the three modes applies:
 | `apiKey` | An [Amazon Bedrock API key](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html), sent as `Authorization: Bearer <key>`. No SigV4. |
 | nothing (`{}` or no block) | SigV4 with the AWS default credential chain, resolved inside the mongot process. |
 
+A credential field that is present but blank (for example a template variable that came out
+empty) is rejected, and the whole catalog file fails to load. Leave the fields out to use the
+default chain; a blank value never falls back to it.
+
 The default credential chain looks, in this order, at:
 
 1. the `aws.accessKeyId` / `aws.secretAccessKey` JVM system properties;
