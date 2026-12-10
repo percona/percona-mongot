@@ -1912,6 +1912,28 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_errorBodyQuotingApiKey_redactedInLog() throws Exception {
+    BedrockClient client = newClient(bedrockModel(apiKey(API_KEY)));
+    BedrockClient.injectHttpClient(
+        client,
+        httpClientReturning(
+            response(
+                403,
+                "{\"message\":\"Invalid API key: Bearer " + API_KEY + "\"}",
+                "UnrecognizedClientException")));
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertFalse(e.getMessage(), e.getMessage().contains(API_KEY));
+    String logged = loggedWarnings();
+    assertTrue(logged, logged.contains("Invalid API key: Bearer <REDACTED>"));
+    assertFalse(logged, logged.contains(API_KEY));
+  }
+
+  @Test
   public void embed_errorBodyWithEscapedSecret_redactedInLog() throws Exception {
     BedrockClient client = newClient(bedrockModel(sessionKeys()));
     String escapedSecret = SECRET_KEY.replace("/", "\\/");
