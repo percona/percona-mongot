@@ -1,0 +1,6 @@
+theme: jekyll-theme-midnight
+title: CVE Status
+description: Percona Search for MongoDB
+show_downloads: false
+exclude:
+  - vex/README.md

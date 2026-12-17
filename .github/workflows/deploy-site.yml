@@ -1,0 +1,43 @@
+name: Deploy GitHub Pages site
+
+# Single owner of the site shell (the Jekyll sources under .github/gh-pages/)
+# and the OpenVEX files (vex/). update-cve-status.yml only publishes its own
+# data slice (cve-data/) and relies on keep_files to preserve this shell.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/gh-pages/**"
+      - "vex/**"
+      - ".github/actions/deploy-gh-pages/**"
+      - ".github/workflows/deploy-site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write # pushes the gh-pages branch
+
+concurrency:
+  group: gh-pages-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-site:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Stage shell and OpenVEX files
+        run: |
+          set -euo pipefail
+          mkdir -p site/vex
+          cp -r .github/gh-pages/. site/
+          cp -r vex/. site/vex/ 2>/dev/null || true
+
+      - name: Deploy shell to gh-pages
+        uses: ./.github/actions/deploy-gh-pages
+        with:
+          publish_dir: ./site # shell + vex only; cve-data is kept
+          github_token: ${{ secrets.GITHUB_TOKEN }}
