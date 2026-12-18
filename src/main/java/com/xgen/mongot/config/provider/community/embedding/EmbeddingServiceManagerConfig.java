@@ -2,6 +2,7 @@ package com.xgen.mongot.config.provider.community.embedding;
 
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.VoyageEmbeddingCredentials;
+import com.xgen.mongot.util.SecretsParser;
 import com.xgen.mongot.util.bson.YamlCodec;
 import com.xgen.mongot.util.bson.parser.BsonDocumentBuilder;
 import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
@@ -244,12 +245,19 @@ public record EmbeddingServiceManagerConfig(List<EmbeddingServiceConfig> configs
             modelNameOf(configDoc));
         continue;
       }
+      Optional<String> secretFileProblem = secretFileProblem(configDoc);
+      if (secretFileProblem.isPresent()) {
+        LOG.warn(
+            "Skipping embedding model '{}': {}", modelNameOf(configDoc), secretFileProblem.get());
+        continue;
+      }
       if ("HUGGINGFACE_INFERENCE".equals(provider) && !hasHuggingFaceTokenOrEndpoint(configDoc)) {
         LOG.warn(
-            "Skipping Hugging Face embedding model '{}': no credentials.apiToken configured "
-                + "for every workload (the hosted Inference API requires a Hugging Face access "
-                + "token on query, collectionScan and changeStream traffic; set "
-                + "providerEndpoint instead for a keyless self-hosted TEI server).",
+            "Skipping Hugging Face embedding model '{}': no credentials.apiToken or"
+                + " credentials.apiTokenFile configured for every workload (the hosted Inference"
+                + " API requires a Hugging Face access token on query, collectionScan and"
+                + " changeStream traffic; set providerEndpoint instead for a keyless self-hosted"
+                + " TEI server).",
             modelNameOf(configDoc));
         continue;
       }
@@ -260,6 +268,12 @@ public record EmbeddingServiceManagerConfig(List<EmbeddingServiceConfig> configs
       // Parse the modified document
       try (DocumentParser configParser = BsonDocumentParser.fromRoot(configDoc).build()) {
         serviceConfigs.add(EmbeddingServiceConfig.fromBson(configParser));
+      } catch (BsonParseException e) {
+        // each entry is parsed from its own root, so the path alone doesn't say which model
+        throw new BsonParseException(
+            String.format("embedding model '%s': %s", modelNameOf(configDoc), e.getMessage()),
+            Optional.empty(),
+            e);
       }
     }
 
@@ -300,7 +314,54 @@ public record EmbeddingServiceManagerConfig(List<EmbeddingServiceConfig> configs
 
   private static boolean hasApiToken(BsonDocument doc) {
     return doc.get("credentials") instanceof BsonDocument credentials
-        && isNonBlankString(credentials, "apiToken");
+        && (isNonBlankString(credentials, "apiToken")
+            || isNonBlankString(credentials, "apiTokenFile"));
+  }
+
+  /**
+   * The first unusable secret file in the entry: missing, too permissive, or empty. Checked before
+   * parsing so a bad secret file skips only its model, like a missing Voyage key file, instead of
+   * failing the whole catalog. Searches the whole entry, so base, workload and tenant credentials
+   * are all covered. Only the provider's own field counts ({@code apiKeyFile} for
+   * OPENAI_COMPATIBLE, {@code apiTokenFile} for HUGGINGFACE_INFERENCE); the parser ignores the
+   * other.
+   */
+  private static Optional<String> secretFileProblem(BsonDocument configDoc) {
+    Optional<String> fileKey =
+        switch (providerOf(configDoc)) {
+          case "OPENAI_COMPATIBLE" -> Optional.of("apiKeyFile");
+          case "HUGGINGFACE_INFERENCE" -> Optional.of("apiTokenFile");
+          default -> Optional.empty();
+        };
+    if (fileKey.isEmpty() || !(configDoc.get("config") instanceof BsonDocument configField)) {
+      return Optional.empty();
+    }
+    return stringsUnderKey(configField, fileKey.get())
+        .map(EmbeddingServiceManagerConfig::unreadableSecret)
+        .flatMap(Optional::stream)
+        .findFirst();
+  }
+
+  /** Every string value stored under {@code key} at any depth of {@code doc}. */
+  private static Stream<String> stringsUnderKey(BsonDocument doc, String key) {
+    return doc.entrySet().stream()
+        .flatMap(
+            entry ->
+                entry.getKey().equals(key) && entry.getValue() instanceof BsonString value
+                    ? Stream.of(value.getValue())
+                    : entry.getValue() instanceof BsonDocument child
+                        ? stringsUnderKey(child, key)
+                        : Stream.empty());
+  }
+
+  private static Optional<String> unreadableSecret(String path) {
+    try {
+      return SecretsParser.readSecretFile(Path.of(path)).isBlank()
+          ? Optional.of("secret file " + path + " is empty")
+          : Optional.empty();
+    } catch (IOException | IllegalArgumentException e) {
+      return Optional.of("cannot read secret file " + path + ": " + e.getMessage());
+    }
   }
 
   private static boolean isNonBlankString(BsonDocument doc, String key) {
