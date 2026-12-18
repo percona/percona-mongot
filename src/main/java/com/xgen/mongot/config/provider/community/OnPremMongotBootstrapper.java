@@ -443,7 +443,8 @@ public class OnPremMongotBootstrapper {
         () -> prometheusServerOptional.ifPresent(PrometheusServer::shutdown),
         () -> ftdcReporterLifecycle.ifPresent(f -> f.stop.run()),
         metadataUpdater::stop,
-        configManager::close,
+        // Also closes configManager, but only after an in-flight update finishes.
+        configMonitor::stop,
         healthCheckServer::stop,
         diskMonitor::stop,
         metadataService::close,
