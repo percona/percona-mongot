@@ -1107,6 +1107,7 @@ public class LuceneSearchIndexReaderTest {
     MetaResults metaResults =
         this.reader.query(
                 query,
+                QueryExecutionContext.empty(),
                 QueryCursorOptions.empty(),
                 BatchSizeStrategySelector.forQuery(query, QueryCursorOptions.empty()),
                 QueryOptimizationFlags.DEFAULT_OPTIONS)
@@ -1132,6 +1133,7 @@ public class LuceneSearchIndexReaderTest {
         this.reader
             .query(
                 query,
+                QueryExecutionContext.empty(),
                 QueryCursorOptions.empty(),
                 BatchSizeStrategySelector.forQuery(query, QueryCursorOptions.empty()),
                 QueryOptimizationFlags.DEFAULT_OPTIONS)
@@ -1156,6 +1158,7 @@ public class LuceneSearchIndexReaderTest {
     BatchProducer metaProducer =
         this.reader.intermediateQuery(
                 query,
+                QueryExecutionContext.empty(),
                 QueryCursorOptions.empty(),
                 BatchSizeStrategySelector.forQuery(query, QueryCursorOptions.empty()),
                 QueryOptimizationFlags.DEFAULT_OPTIONS)
@@ -1192,6 +1195,7 @@ public class LuceneSearchIndexReaderTest {
             () ->
                 staticMappingReader.query(
                     query,
+                    QueryExecutionContext.empty(),
                     QueryCursorOptions.empty(),
                     BatchSizeStrategySelector.forQuery(query, QueryCursorOptions.empty()),
                     QueryOptimizationFlags.DEFAULT_OPTIONS));
@@ -1222,6 +1226,7 @@ public class LuceneSearchIndexReaderTest {
         () ->
             staticMappingReader.query(
                 query,
+                QueryExecutionContext.empty(),
                 QueryCursorOptions.empty(),
                 BatchSizeStrategySelector.forQuery(query, QueryCursorOptions.empty()),
                 QueryOptimizationFlags.DEFAULT_OPTIONS));
@@ -1241,6 +1246,7 @@ public class LuceneSearchIndexReaderTest {
         staticMappingReader
             .query(
                 query,
+                QueryExecutionContext.empty(),
                 QueryCursorOptions.empty(),
                 BatchSizeStrategySelector.forQuery(query, QueryCursorOptions.empty()),
                 QueryOptimizationFlags.DEFAULT_OPTIONS)
