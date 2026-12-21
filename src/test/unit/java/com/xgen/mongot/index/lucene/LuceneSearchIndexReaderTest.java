@@ -9,6 +9,7 @@ import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -16,6 +17,8 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import com.xgen.mongot.cursor.CursorConfig;
+import com.xgen.mongot.cursor.batch.BatchCursorOptions;
 import com.xgen.mongot.cursor.batch.BatchSizeStrategy;
 import com.xgen.mongot.cursor.batch.BatchSizeStrategySelector;
 import com.xgen.mongot.cursor.batch.QueryCursorOptions;
@@ -25,6 +28,7 @@ import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlagRegistry;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlags;
 import com.xgen.mongot.index.BatchProducer;
 import com.xgen.mongot.index.IndexMetricsUpdater;
+import com.xgen.mongot.index.MeteredBatchProducer;
 import com.xgen.mongot.index.MeteredIndexWriter;
 import com.xgen.mongot.index.SearchIndexReader.SearchProducerAndMetaResults;
 import com.xgen.mongot.index.analyzer.wrapper.LuceneAnalyzer;
@@ -37,15 +41,18 @@ import com.xgen.mongot.index.lucene.merge.InstrumentedConcurrentMergeScheduler;
 import com.xgen.mongot.index.lucene.quantization.BinaryQuantizedVectorRescorer;
 import com.xgen.mongot.index.lucene.query.LuceneSearchQueryFactoryDistributor;
 import com.xgen.mongot.index.lucene.query.util.DisableBulkScorerQuery;
+import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.lucene.searcher.LuceneSearcherFactory;
 import com.xgen.mongot.index.lucene.searcher.LuceneSearcherManager;
 import com.xgen.mongot.index.lucene.searcher.QueryCacheProvider;
 import com.xgen.mongot.index.lucene.util.LuceneDocumentIdEncoder;
 import com.xgen.mongot.index.lucene.writer.SingleLuceneIndexWriter;
 import com.xgen.mongot.index.query.CollectorQuery;
+import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.OperatorQuery;
 import com.xgen.mongot.index.query.Query;
+import com.xgen.mongot.index.query.QueryExecutionContext;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.SearchQuery;
 import com.xgen.mongot.index.query.VectorSearchQuery;
@@ -408,6 +415,7 @@ public class LuceneSearchIndexReaderTest {
         () ->
             this.reader.query(
                 query,
+                QueryExecutionContext.empty(),
                 QueryCursorOptions.empty(),
                 BatchSizeStrategySelector.forQuery(query, QueryCursorOptions.empty()),
                 QueryOptimizationFlags.DEFAULT_OPTIONS));
@@ -428,6 +436,7 @@ public class LuceneSearchIndexReaderTest {
             () ->
                 this.reader.query(
                     query,
+                    QueryExecutionContext.empty(),
                     QueryCursorOptions.empty(),
                     BatchSizeStrategySelector.forQuery(query, QueryCursorOptions.empty()),
                     QueryOptimizationFlags.DEFAULT_OPTIONS));
@@ -463,6 +472,7 @@ public class LuceneSearchIndexReaderTest {
 
     this.reader.query(
         sequentialQuery,
+        QueryExecutionContext.empty(),
         QueryCursorOptions.empty(),
         BatchSizeStrategySelector.forQuery(sequentialQuery, QueryCursorOptions.empty()),
         QueryOptimizationFlags.DEFAULT_OPTIONS);
@@ -478,6 +488,7 @@ public class LuceneSearchIndexReaderTest {
 
     this.reader.query(
         concurrentQuery,
+        QueryExecutionContext.empty(),
         QueryCursorOptions.empty(),
         BatchSizeStrategySelector.forQuery(concurrentQuery, QueryCursorOptions.empty()),
         QueryOptimizationFlags.DEFAULT_OPTIONS);
@@ -765,6 +776,7 @@ public class LuceneSearchIndexReaderTest {
       throws IOException, InvalidQueryException, InterruptedException {
     return this.reader.query(
             queryDefinition,
+            QueryExecutionContext.empty(),
             QueryCursorOptions.empty(),
             BatchSizeStrategySelector.forQuery(queryDefinition, QueryCursorOptions.empty()),
             QueryOptimizationFlags.DEFAULT_OPTIONS)
@@ -775,10 +787,119 @@ public class LuceneSearchIndexReaderTest {
       throws IOException, InvalidQueryException, InterruptedException {
     return this.reader.intermediateQuery(
             queryDefinition,
+            QueryExecutionContext.empty(),
             QueryCursorOptions.empty(),
             BatchSizeStrategySelector.forQuery(queryDefinition, QueryCursorOptions.empty()),
             QueryOptimizationFlags.DEFAULT_OPTIONS)
         .searchBatchProducer;
+  }
+
+  private static final OperatorQuery MATCH_ALL_NAME_QUERY =
+      OperatorQueryBuilder.builder()
+          .operator(
+              OperatorBuilder.exists()
+                  .path("foo")
+                  .score(ScoreBuilder.constant().value(1).build())
+                  .build())
+          .index(MOCK_INDEX_NAME)
+          .returnStoredSource(false)
+          .build();
+
+  private void indexDocuments(int count) throws IOException {
+    for (int i = 0; i < count; i++) {
+      BsonDocument bson = new BsonDocument().append("_id", new BsonInt32(i));
+      Document doc = new Document();
+      doc.add(
+          LuceneDocumentIdEncoder.documentIdField(LuceneDocumentIdEncoder.encodeDocumentId(bson)));
+      doc.add(
+          new StringField(
+              FieldName.MetaField.FIELD_NAMES.getLuceneFieldName(), "foo", Field.Store.NO));
+      this.writer.addDocument(doc);
+    }
+    this.writer.commit();
+    this.reader.refresh();
+  }
+
+  private BatchProducer queryWithDeadline(QueryType queryType, long deadlineTimestampMs)
+      throws IOException, InvalidQueryException, InterruptedException {
+    var context = QueryExecutionContext.withDeadline(Optional.of(deadlineTimestampMs));
+    var batchSizeStrategy =
+        BatchSizeStrategySelector.forQuery(MATCH_ALL_NAME_QUERY, QueryCursorOptions.empty());
+    return switch (queryType) {
+      case INTERMEDIATE ->
+          this.reader.intermediateQuery(
+                  MATCH_ALL_NAME_QUERY,
+                  context,
+                  QueryCursorOptions.empty(),
+                  batchSizeStrategy,
+                  QueryOptimizationFlags.DEFAULT_OPTIONS)
+              .searchBatchProducer;
+      case NON_INTERMEDIATE ->
+          this.reader.query(
+                  MATCH_ALL_NAME_QUERY,
+                  context,
+                  QueryCursorOptions.empty(),
+                  batchSizeStrategy,
+                  QueryOptimizationFlags.DEFAULT_OPTIONS)
+              .searchBatchProducer;
+    };
+  }
+
+  @Theory
+  public void query_elapsedDeadline_throwsDeadlineExceeded(
+      @FromDataPoints("allQueryTypes") QueryType queryType) throws Exception {
+    indexDocuments(5);
+
+    assertThrows(
+        DeadlineExceededException.class,
+        () -> queryWithDeadline(queryType, System.currentTimeMillis() - 1));
+  }
+
+  @Theory
+  public void query_elapsedDeadline_releasesSearcherReferences(
+      @FromDataPoints("allQueryTypes") QueryType queryType) throws Exception {
+    indexDocuments(5);
+    // indexDocuments refreshes the reader, so capture the reader that the refresh created.
+    ArgumentCaptor<IndexReader> readers = ArgumentCaptor.forClass(IndexReader.class);
+    verify(this.searcherFactory, atLeastOnce()).newSearcher(readers.capture(), any());
+    IndexReader internalReader = readers.getValue();
+    int refCountBefore = internalReader.getRefCount();
+
+    assertThrows(
+        DeadlineExceededException.class,
+        () -> queryWithDeadline(queryType, System.currentTimeMillis() - 1));
+
+    assertEquals(refCountBefore, internalReader.getRefCount());
+  }
+
+  @Theory
+  public void query_futureDeadline_returnsResults(
+      @FromDataPoints("allQueryTypes") QueryType queryType) throws Exception {
+    indexDocuments(5);
+
+    BatchProducer producer = queryWithDeadline(queryType, System.currentTimeMillis() + 60_000);
+
+    var sizeLimit = CursorConfig.DEFAULT_BSON_SIZE_SOFT_LIMIT;
+    producer.execute(sizeLimit, BatchCursorOptions.empty());
+    assertThat(producer.getNextBatch(sizeLimit).size()).isEqualTo(5);
+    producer.close();
+  }
+
+  @Theory
+  public void query_futureDeadline_leavesNoTimeoutOnTheCursorSearcher(
+      @FromDataPoints("allQueryTypes") QueryType queryType) throws Exception {
+    indexDocuments(5);
+
+    BatchProducer producer = queryWithDeadline(queryType, System.currentTimeMillis() + 60_000);
+
+    assertThat(indexSearcherOf(producer).getTimeout()).isNull();
+    producer.close();
+  }
+
+  private static LuceneIndexSearcher indexSearcherOf(BatchProducer producer) {
+    BatchProducer unwrapped =
+        producer instanceof MeteredBatchProducer metered ? metered.unwrap() : producer;
+    return ((LuceneSearchBatchProducer) unwrapped).getIndexSearcher();
   }
 
   @Test
@@ -970,5 +1091,50 @@ public class LuceneSearchIndexReaderTest {
     doc.add(new SortedSetDocValuesFacetField(dimension, value));
     FacetsConfig config = new FacetsConfig();
     writer.addDocument(config.build(doc));
+  }
+
+  private static DynamicFeatureFlagRegistry highCardinalityMetricRegistry(boolean enabled) {
+    DynamicFeatureFlagRegistry registry = mock(DynamicFeatureFlagRegistry.class);
+    Mockito.when(registry.evaluateClusterInvariant(DynamicFeatureFlags.HIGH_CARDINALITY_AGG_METRIC))
+        .thenReturn(enabled);
+    return registry;
+  }
+
+  @Test
+  public void shouldRecordHighCardinalityAggQuery_atThresholdFlagEnabled_returnsFalse() {
+    // The threshold is exclusive: exactly 900,000 does not count.
+    assertThat(
+            LuceneSearchIndexReader.shouldRecordHighCardinalityAggQuery(
+                highCardinalityMetricRegistry(true), /* estimate= */ 900_000))
+        .isFalse();
+  }
+
+  @Test
+  public void shouldRecordHighCardinalityAggQuery_aboveThresholdFlagEnabled_returnsTrue() {
+    assertThat(
+            LuceneSearchIndexReader.shouldRecordHighCardinalityAggQuery(
+                highCardinalityMetricRegistry(true), /* estimate= */ 900_001))
+        .isTrue();
+  }
+
+  @Test
+  public void shouldRecordHighCardinalityAggQuery_aboveThresholdFlagDisabled_returnsFalse() {
+    assertThat(
+            LuceneSearchIndexReader.shouldRecordHighCardinalityAggQuery(
+                highCardinalityMetricRegistry(false), /* estimate= */ 1_000_000))
+        .isFalse();
+  }
+
+  @Test
+  public void shouldRecordHighCardinalityAggQuery_aboveThresholdFlagUnregistered_returnsFalse() {
+    // An empty registry falls back to the flag default, which is off.
+    var registry =
+        new DynamicFeatureFlagRegistry(
+            Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+
+    assertThat(
+            LuceneSearchIndexReader.shouldRecordHighCardinalityAggQuery(
+                registry, /* estimate= */ 1_000_000))
+        .isFalse();
   }
 }

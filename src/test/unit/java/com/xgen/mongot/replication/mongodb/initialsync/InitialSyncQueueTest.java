@@ -78,6 +78,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -103,6 +104,15 @@ public class InitialSyncQueueTest {
   private static final InitialSyncResumeInfo NATURAL_ORDER_INITIAL_SYNC_RESUME_INFO =
       new BufferlessNaturalOrderInitialSyncResumeInfo(
           new BsonTimestamp(), new BsonDocument(), Optional.empty());
+
+  private static final InitialSyncResumeInfo PARALLEL_NATURAL_ORDER_INITIAL_SYNC_RESUME_INFO =
+      new BufferlessParallelNaturalOrderInitialSyncResumeInfo(
+          new BsonTimestamp(),
+          UUID.fromString("390a604a-4979-4d10-9f4f-3d2552224aee"),
+          List.of(
+              new PartitionResumeInfo(
+                  0, Optional.empty(), Optional.empty(), Optional.of(250L), false)),
+          Optional.empty());
 
   private static final DocumentIndexer DOCUMENT_INDEXER = mockDocumentIndexer();
 
@@ -494,6 +504,27 @@ public class InitialSyncQueueTest {
                 MOCK_INDEX_DEFINITION_GENERATION,
                 () -> {},
                 NATURAL_ORDER_INITIAL_SYNC_RESUME_INFO,
+                IGNORE_METRICS,
+                false,
+                false));
+  }
+
+  @Test
+  public void
+      testBufferlessInitialSyncsQueue_RejectsParallelNaturalOrderResumeInfoWhenScanUnsupported()
+          throws Exception {
+    Mocks mocks = Mocks.create(Map.of(MOCK_INDEX_GENERATION_ID, () -> RESUME_INFO));
+
+    // A parallel token's record ids are as node-local as a sequential one's, so it is rejected on
+    // the same grounds. Without that the partitions would be handed to an _id-order scan.
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            mocks.initialSyncQueue.enqueueResume(
+                DOCUMENT_INDEXER,
+                MOCK_INDEX_DEFINITION_GENERATION,
+                () -> {},
+                PARALLEL_NATURAL_ORDER_INITIAL_SYNC_RESUME_INFO,
                 IGNORE_METRICS,
                 false,
                 false));
@@ -1439,6 +1470,10 @@ public class InitialSyncQueueTest {
                     false,
                     false));
     assertThat(error.getType()).isEqualTo(InitialSyncException.Type.RESUMABLE_TRANSIENT);
+    assertThat(error)
+        .hasCauseThat()
+        .hasMessageThat()
+        .isEqualTo("Initial sync for index " + MOCK_INDEX_GENERATION_ID.indexId + " is paused");
     var resumeError =
         assertThrows(
             InitialSyncException.class,
@@ -1496,6 +1531,11 @@ public class InitialSyncQueueTest {
     state.updatePausedIndexIds(List.of(index.getIndexId()));
     queue.resume();
     assertCompletesInitialSyncException(future, InitialSyncException.Type.RESUMABLE_TRANSIENT);
+    assertThat(assertThrows(ExecutionException.class, future::get))
+        .hasCauseThat()
+        .hasCauseThat()
+        .hasMessageThat()
+        .isEqualTo("Initial sync for index " + index.getIndexId() + " is paused");
     assertNumberOfEmbeddingPermits(mocks, 1);
     assertThat(mocks.queued).isEmpty();
     assertThat(mocks.inProgress).isEmpty();

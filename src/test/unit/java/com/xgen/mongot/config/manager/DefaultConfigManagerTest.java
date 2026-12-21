@@ -27,6 +27,9 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.xgen.mongot.config.backup.ConfigJournalV1;
 import com.xgen.mongot.config.backup.JournalEntryIdentity;
 import com.xgen.mongot.config.backup.QuarantinePolicy;
@@ -71,7 +74,6 @@ import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.FileUtils;
 import com.xgen.mongot.util.FutureUtils;
 import com.xgen.mongot.util.bson.JsonCodec;
-import com.xgen.mongot.util.bson.parser.BsonParseException;
 import com.xgen.mongot.util.mongodb.ConnectionStringUtil;
 import com.xgen.mongot.util.mongodb.SyncSourceConfig;
 import com.xgen.testing.mongot.config.backup.ConfigJournalV1Builder;
@@ -89,6 +91,7 @@ import com.xgen.testing.mongot.mock.index.VectorIndex;
 import com.xgen.testing.mongot.mock.index.query.Query;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -113,10 +116,15 @@ import org.bson.json.JsonObject;
 import org.bson.types.ObjectId;
 import org.junit.Assert;
 import org.junit.Test;
+import org.junit.function.ThrowingRunnable;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
+import org.slf4j.LoggerFactory;
 
 public class DefaultConfigManagerTest {
+
+  private static final Logger CRASH_LOGGER = (Logger) LoggerFactory.getLogger(Crash.class);
+
   /**
    * The journal is read fail-fast until quarantineUnparseableIndex is turned on, so that enabling
    * the flag is the only thing that changes startup behaviour for a malformed definition.
@@ -148,20 +156,51 @@ public class DefaultConfigManagerTest {
     mocks.assertNoIndexActivity();
   }
 
+  /** The journal is read fail-fast, so an unparseable entry crashes under the journal category. */
   @Test
-  public void initializeFromExistingJournal_failFast_unparseableEntryFailsInit() throws Exception {
+  public void initializeFromExistingJournal_failFast_unparseableEntryCrashes() throws Exception {
     ConfigStateMocks mocks = ConfigStateMocks.create();
     writeJournalWithUnparseableLiveIndex(mocks.configJournalPath);
 
-    Assert.assertThrows(
-        BsonParseException.class,
-        () ->
-            DefaultConfigManager.initializeFromExistingJournal(
-                mocks.configState,
-                mocks.configJournalPath,
-                Optional.empty(),
-                new SimpleMeterRegistry(),
-                QuarantinePolicy.FAIL_FAST));
+    String crashCategory =
+        crashCategoryOf(
+            () ->
+                DefaultConfigManager.initializeFromExistingJournal(
+                    mocks.configState,
+                    mocks.configJournalPath,
+                    Optional.empty(),
+                    new SimpleMeterRegistry(),
+                    QuarantinePolicy.FAIL_FAST));
+
+    assertEquals(Crash.CrashCategory.CONFIG_JOURNAL_INITIALIZE_FAILURE.toString(), crashCategory);
+  }
+
+  /** A full disk writing the journal back out must infer DISK_FULL, not the journal category. */
+  @Test
+  public void initialize_diskFullWritingJournal_crashesAsDiskFull() throws Exception {
+    ConfigStateMocks mocks = ConfigStateMocks.create();
+    FileUtils.atomicallyReplace(
+        mocks.configJournalPath,
+        JsonCodec.toJson(ConfigJournalV1Builder.builder().build().toBson()));
+    Mockito.doThrow(
+            new FileSystemException(
+                mocks.configJournalPath.resolveSibling("configJournal.json.tmp").toString(),
+                null,
+                "No space left on device"))
+        .when(mocks.journalWriter)
+        .persist(any());
+
+    String crashCategory =
+        crashCategoryOf(
+            () ->
+                DefaultConfigManager.initializeFromExistingJournalOrCrash(
+                    mocks.configState,
+                    mocks.configJournalPath,
+                    Optional.empty(),
+                    new SimpleMeterRegistry(),
+                    QuarantinePolicy.FAIL_FAST));
+
+    assertEquals(Crash.CrashCategory.DISK_FULL.toString(), crashCategory);
   }
 
   /**
@@ -220,6 +259,39 @@ public class DefaultConfigManagerTest {
     private HaltError() {
       super("halt");
     }
+  }
+
+  /**
+   * Runs {@code action} under a halt handler and returns the crash category it reports. Uses a log
+   * appender because {@link Crash#setCrashLogPath} can only be set once per JVM.
+   */
+  @Crash.TestOnlyHaltHandler
+  private static String crashCategoryOf(ThrowingRunnable action) {
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    CRASH_LOGGER.addAppender(appender);
+    Crash.setHaltHandlerForTesting(
+        code -> {
+          throw new HaltError();
+        });
+    try {
+      Assert.assertThrows(HaltError.class, action);
+    } finally {
+      Crash.clearHaltHandlerForTesting();
+      CRASH_LOGGER.detachAppender(appender);
+    }
+
+    String crashLog =
+        appender.list.stream()
+            .flatMap(event -> event.getKeyValuePairs().stream())
+            .filter(keyValue -> keyValue.key.equals("crashLog"))
+            .map(keyValue -> (String) keyValue.value)
+            .findFirst()
+            .orElseThrow();
+    return new JsonObject(crashLog.split("\n")[0])
+        .toBsonDocument()
+        .getString("crashCategory")
+        .getValue();
   }
 
   /**
@@ -516,7 +588,8 @@ public class DefaultConfigManagerTest {
     mocks.clearInvocations();
 
     // Update the config manager with a desired state of no indexes.
-    mocks.configManager.update(emptyList(), emptyList(), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), emptyList(), emptyList(), emptySet(), emptySet(), Map.of());
 
     mocks.assertNoIndexActivity();
     mocks.assertConfigUpdated(0, 0);
@@ -536,7 +609,8 @@ public class DefaultConfigManagerTest {
     // Update the config manager with our desired index.
     List<SearchIndexDefinition> indexDefinitions = Collections.singletonList(MOCK_INDEX_DEFINITION);
 
-    mocks.configManager.update(emptyList(), indexDefinitions, emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), indexDefinitions, emptyList(), emptySet(), emptySet(), Map.of());
 
     mocks.assertIndexCatalogedAndReplicated();
     mocks.waitForIndexInitialization(MOCK_INDEX_DEFINITION_GENERATION_CURRENT.getGenerationId());
@@ -560,7 +634,8 @@ public class DefaultConfigManagerTest {
     List<VectorIndexDefinition> indexDefinitions =
         Collections.singletonList(MOCK_VECTOR_DEFINITION);
 
-    mocks.configManager.update(indexDefinitions, emptyList(), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        indexDefinitions, emptyList(), emptyList(), emptySet(), emptySet(), Map.of());
 
     mocks.assertIndexCatalogedAndReplicated();
     mocks.waitForIndexInitialization(
@@ -581,7 +656,8 @@ public class DefaultConfigManagerTest {
 
     // Update the config manager with our desired index.
     List<SearchIndexDefinition> indexDefinitions = Collections.singletonList(MOCK_INDEX_DEFINITION);
-    mocks.configManager.update(emptyList(), indexDefinitions, emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), indexDefinitions, emptyList(), emptySet(), emptySet(), Map.of());
 
     // Get the Index so we can verify it was dropped later.
     Optional<IndexGeneration> optionalIndex = mocks.indexCatalog.getIndexById(MOCK_INDEX_ID);
@@ -593,7 +669,8 @@ public class DefaultConfigManagerTest {
     mocks.clearInvocations();
 
     // Now update the config manager again to remove the index.
-    mocks.configManager.update(emptyList(), emptyList(), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), emptyList(), emptyList(), emptySet(), emptySet(), Map.of());
 
     // It's very important that the indexed dropped in the following specific order (see comment in
     // DesiredConfigStateUpdater::dropIndex), so we test for it explicitly.
@@ -624,7 +701,8 @@ public class DefaultConfigManagerTest {
     // Update the config manager with our desired index.
     List<VectorIndexDefinition> indexDefinitions =
         Collections.singletonList(MOCK_VECTOR_DEFINITION);
-    mocks.configManager.update(indexDefinitions, emptyList(), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        indexDefinitions, emptyList(), emptyList(), emptySet(), emptySet(), Map.of());
 
     // Get the Index so we can verify it was dropped later.
     Optional<IndexGeneration> optionalIndex =
@@ -636,7 +714,8 @@ public class DefaultConfigManagerTest {
     mocks.clearInvocations();
 
     // Now update the config manager again to remove the index.
-    mocks.configManager.update(emptyList(), emptyList(), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), emptyList(), emptyList(), emptySet(), emptySet(), Map.of());
 
     // It's very important that the indexed dropped in the following specific order (see comment in
     // DesiredConfigStateUpdater::dropIndex), so we test for it explicitly.
@@ -671,7 +750,7 @@ public class DefaultConfigManagerTest {
             .analyzerName("lucene.keyword")
             .build();
     mocks.configManager.update(
-        emptyList(), List.of(MOCK_INDEX_DEFINITION), emptyList(), emptySet(), emptySet());
+        emptyList(), List.of(MOCK_INDEX_DEFINITION), emptyList(), emptySet(), emptySet(), Map.of());
     configStateMocks.assertIndexCatalogSize(1);
 
     // important for this test, otherwise the index will be created in steady state and be swapped
@@ -679,7 +758,8 @@ public class DefaultConfigManagerTest {
     configStateMocks.setStatusForCreatedIndexes(IndexStatus.initialSync());
 
     // index definition changed, we expect a swap to be staged:
-    mocks.configManager.update(emptyList(), List.of(newDef), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), List.of(newDef), emptyList(), emptySet(), emptySet(), Map.of());
     var oldIndex = configStateMocks.indexCatalog.getIndexById(MOCK_INDEX_ID).orElseThrow();
     var newIndex = configStateMocks.staged.getIndex(MOCK_INDEX_ID).orElseThrow();
     mocks.waitForIndexInitialization(oldIndex.getGenerationId());
@@ -697,7 +777,8 @@ public class DefaultConfigManagerTest {
             .cursorId;
 
     newIndex.getIndex().setStatus(IndexStatus.steady());
-    mocks.configManager.update(emptyList(), List.of(newDef), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), List.of(newDef), emptyList(), emptySet(), emptySet(), Map.of());
 
     // indexes should have been swapped at this point
     configStateMocks.assertStagedIndexesAre();
@@ -706,7 +787,8 @@ public class DefaultConfigManagerTest {
 
     mocks.cursorManager.killCursor(cursorId);
     // in this config cycle we have no cursors on the old index, so it is ready to be dropped.
-    mocks.configManager.update(emptyList(), List.of(newDef), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), List.of(newDef), emptyList(), emptySet(), emptySet(), Map.of());
     configStateMocks.assertLiveIndexesAre(newIndex);
     configStateMocks.assertPhasingOutIndexesAre();
   }
@@ -729,7 +811,7 @@ public class DefaultConfigManagerTest {
 
     // first create an index
     mocks.configManager.update(
-        emptyList(), List.of(MOCK_INDEX_DEFINITION), emptyList(), emptySet(), emptySet());
+        emptyList(), List.of(MOCK_INDEX_DEFINITION), emptyList(), emptySet(), emptySet(), Map.of());
     configStateMocks.assertIndexCatalogSize(1);
 
     // important for this test, otherwise the index will be created in steady state and be swapped
@@ -737,14 +819,16 @@ public class DefaultConfigManagerTest {
     configStateMocks.setStatusForCreatedIndexes(IndexStatus.initialSync());
 
     // index definition changed, we expect a swap to be staged:
-    mocks.configManager.update(emptyList(), List.of(def1), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), List.of(def1), emptyList(), emptySet(), emptySet(), Map.of());
 
     mocks.waitForIndexInitialization(Generation.CURRENT.generationId(MOCK_INDEX_ID));
     var oldIndex = configStateMocks.indexCatalog.getIndexById(MOCK_INDEX_ID).orElseThrow();
     InitializedIndex initializedIndex = mocks.getInitializedIndex(oldIndex);
     var newIndexDef1 = configStateMocks.staged.getIndex(MOCK_INDEX_ID).orElseThrow();
 
-    mocks.configManager.update(emptyList(), List.of(def2), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), List.of(def2), emptyList(), emptySet(), emptySet(), Map.of());
 
     // def1 no longer relevant and should have been dropped
     verify(newIndexDef1.getIndex(), atLeastOnce()).drop();
@@ -769,7 +853,7 @@ public class DefaultConfigManagerTest {
 
     // first create an index and "wait" for steady
     mocks.configManager.update(
-        emptyList(), List.of(MOCK_INDEX_DEFINITION), emptyList(), emptySet(), emptySet());
+        emptyList(), List.of(MOCK_INDEX_DEFINITION), emptyList(), emptySet(), emptySet(), Map.of());
     var oldIndex =
         mocks.indexCatalog.getIndexById(MOCK_INDEX_DEFINITION.getIndexId()).orElseThrow();
     oldIndex.getIndex().setStatus(IndexStatus.steady());
@@ -779,10 +863,11 @@ public class DefaultConfigManagerTest {
         SearchIndexDefinitionBuilder.from(MOCK_INDEX_DEFINITION)
             .analyzerName("lucene.keyword")
             .build();
-    mocks.configManager.update(emptyList(), List.of(def1), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), List.of(def1), emptyList(), emptySet(), emptySet(), Map.of());
     // "regret" and revert to the first definition:
     mocks.configManager.update(
-        emptyList(), List.of(MOCK_INDEX_DEFINITION), emptyList(), emptySet(), emptySet());
+        emptyList(), List.of(MOCK_INDEX_DEFINITION), emptyList(), emptySet(), emptySet(), Map.of());
     configStateMocks.assertStagedIndexesAre();
     configStateMocks.assertLiveIndexesAre(oldIndex);
     configStateMocks.assertIndexCatalogSize(1);
@@ -800,14 +885,14 @@ public class DefaultConfigManagerTest {
 
     // create an index and "wait" for initial sync
     mocks.configManager.update(
-        emptyList(), List.of(liveDefinition), emptyList(), emptySet(), emptySet());
+        emptyList(), List.of(liveDefinition), emptyList(), emptySet(), emptySet(), Map.of());
     var liveIndex =
         mocks.indexCatalog.getIndexById(MOCK_INDEX_DEFINITION.getIndexId()).orElseThrow();
     liveIndex.getIndex().setStatus(IndexStatus.initialSync());
 
     // stage a swap with the updated defintion
     mocks.configManager.update(
-        emptyList(), List.of(stagedDefinition), emptyList(), emptySet(), emptySet());
+        emptyList(), List.of(stagedDefinition), emptyList(), emptySet(), emptySet(), Map.of());
 
     // check that previously live index is dropped
     verify(liveIndex.getIndex(), atLeastOnce()).drop();
@@ -833,7 +918,7 @@ public class DefaultConfigManagerTest {
 
     // Create an index and set recovering status
     mocks.configManager.update(
-        emptyList(), List.of(liveDefinition), emptyList(), emptySet(), emptySet());
+        emptyList(), List.of(liveDefinition), emptyList(), emptySet(), emptySet(), Map.of());
     var liveIndex =
         mocks.indexCatalog.getIndexById(MOCK_INDEX_DEFINITION.getIndexId()).orElseThrow();
     liveIndex.getIndex().setStatus(IndexStatus.recoveringNonTransient(new BsonTimestamp()));
@@ -841,7 +926,7 @@ public class DefaultConfigManagerTest {
     // Run another update cycle with the same definitions
     configStateMocks.clearInvocations();
     mocks.configManager.update(
-        emptyList(), List.of(liveDefinition), emptyList(), emptySet(), emptySet());
+        emptyList(), List.of(liveDefinition), emptyList(), emptySet(), emptySet(), Map.of());
 
     // Check that the live index still exists and a new one was staged with the same definition
     configStateMocks.assertIndexCatalogSize(1);
@@ -869,14 +954,14 @@ public class DefaultConfigManagerTest {
 
     // Create an index in steady state
     mocks.configManager.update(
-        emptyList(), List.of(liveDefinition), emptyList(), emptySet(), emptySet());
+        emptyList(), List.of(liveDefinition), emptyList(), emptySet(), emptySet(), Map.of());
     var liveIndex =
         mocks.indexCatalog.getIndexById(MOCK_INDEX_DEFINITION.getIndexId()).orElseThrow();
     liveIndex.getIndex().setStatus(IndexStatus.steady());
 
     // Stage a swap with updated definition
     mocks.configManager.update(
-        emptyList(), List.of(stagedDefinition), emptyList(), emptySet(), emptySet());
+        emptyList(), List.of(stagedDefinition), emptyList(), emptySet(), emptySet(), Map.of());
 
     // Check that the live index still exists and a new one was staged with the same definition
     configStateMocks.assertIndexCatalogSize(1);
@@ -888,7 +973,7 @@ public class DefaultConfigManagerTest {
     configStateMocks.clearInvocations();
     liveIndex.getIndex().setStatus(IndexStatus.recoveringNonTransient(new BsonTimestamp()));
     mocks.configManager.update(
-        emptyList(), List.of(stagedDefinition), emptyList(), emptySet(), emptySet());
+        emptyList(), List.of(stagedDefinition), emptyList(), emptySet(), emptySet(), Map.of());
 
     // Check that no indexes were staged.
     configStateMocks.assertNoIndexActivity();
@@ -912,7 +997,8 @@ public class DefaultConfigManagerTest {
         singletonList(MOCK_INDEX_DEFINITION),
         emptyList(),
         emptySet(),
-        emptySet());
+        emptySet(),
+        Map.of());
 
     mocks.waitForIndexInitialization(
         MOCK_VECTOR_INDEX_DEFINITION_GENERATION_CURRENT.getGenerationId());
@@ -986,7 +1072,8 @@ public class DefaultConfigManagerTest {
             "db",
             UUID.randomUUID(),
             name,
-            new Generation(new UserIndexVersion(1), IndexFormatVersion.CURRENT)),
+            new Generation(new UserIndexVersion(1), IndexFormatVersion.CURRENT),
+            Optional.empty()),
         IndexDefinitionGeneration.Type.SEARCH,
         "missing field 'fieldFromTheFuture'",
         new BsonDocument("fieldFromTheFuture", new BsonBoolean(true)));
@@ -1002,7 +1089,8 @@ public class DefaultConfigManagerTest {
         singletonList(MOCK_INDEX_DEFINITION),
         emptyList(),
         emptySet(),
-        emptySet());
+        emptySet(),
+        Map.of());
 
     List<IndexDefinition> expected = List.of(MOCK_INDEX_DEFINITION, MOCK_VECTOR_DEFINITION);
     var actual = new ArrayList<>(mocks.configManager.getLiveIndexes());
@@ -1025,14 +1113,19 @@ public class DefaultConfigManagerTest {
 
     // Create an index in steady state
     mocks.configManager.update(
-        emptyList(), singletonList(MOCK_INDEX_DEFINITION), emptyList(), emptySet(), emptySet());
+        emptyList(),
+        singletonList(MOCK_INDEX_DEFINITION),
+        emptyList(),
+        emptySet(),
+        emptySet(),
+        Map.of());
     var liveIndex =
         mocks.indexCatalog.getIndexById(MOCK_INDEX_DEFINITION.getIndexId()).orElseThrow();
     liveIndex.getIndex().setStatus(IndexStatus.steady());
 
     // Stage a swap with updated definition
     mocks.configManager.update(
-        emptyList(), List.of(stagedDefinition), emptyList(), emptySet(), emptySet());
+        emptyList(), List.of(stagedDefinition), emptyList(), emptySet(), emptySet(), Map.of());
 
     GenerationId generationId = new GenerationId(MOCK_INDEX_ID, Generation.CURRENT);
     IndexGenerationStateMetrics initialIndex =
@@ -1128,7 +1221,8 @@ public class DefaultConfigManagerTest {
     DefaultConfigManagerMocks mocks = DefaultConfigManagerMocks.create(path);
     mocks.assertEmptyOrNoConfigJournalInit();
     // updates will write an empty config, and create all the directories
-    mocks.configManager.update(emptyList(), emptyList(), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), emptyList(), emptyList(), emptySet(), emptySet(), Map.of());
     Assert.assertTrue(path.toFile().exists());
   }
 
@@ -1518,7 +1612,7 @@ public class DefaultConfigManagerTest {
 
     // Create v1 and let it reach steady state.
     mocks.configManager.update(
-        emptyList(), List.of(MOCK_INDEX_DEFINITION), emptyList(), emptySet(), emptySet());
+        emptyList(), List.of(MOCK_INDEX_DEFINITION), emptyList(), emptySet(), emptySet(), Map.of());
     var liveIndex = mocks.indexCatalog.getIndexById(MOCK_INDEX_ID).orElseThrow();
     liveIndex.getIndex().setStatus(IndexStatus.steady());
 
@@ -1531,7 +1625,8 @@ public class DefaultConfigManagerTest {
         SearchIndexDefinitionBuilder.from(MOCK_INDEX_DEFINITION)
             .analyzerName("lucene.keyword")
             .build();
-    mocks.configManager.update(emptyList(), List.of(newDef), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), List.of(newDef), emptyList(), emptySet(), emptySet(), Map.of());
 
     var stagedIndex = configStateMocks.staged.getIndex(MOCK_INDEX_ID).orElseThrow();
 
@@ -1546,7 +1641,8 @@ public class DefaultConfigManagerTest {
 
     // Run another update cycle. IndexInitialSyncRecovery should skip v1 because v2 is staged.
     // Then StagedIndexesSwapper swaps v2 into live because v1 is non-serviceable (FAILED).
-    mocks.configManager.update(emptyList(), List.of(newDef), emptyList(), emptySet(), emptySet());
+    mocks.configManager.update(
+        emptyList(), List.of(newDef), emptyList(), emptySet(), emptySet(), Map.of());
 
     // v2 was promoted to live by StagedIndexesSwapper (v1 is FAILED and non-serviceable).
     configStateMocks.assertLiveIndexesAre(stagedIndex);
@@ -1558,9 +1654,8 @@ public class DefaultConfigManagerTest {
   }
 
   @Test
-  public void startLifecycle_readyCustomVectorEngine_enqueuesCatalogAndStaged() throws Exception {
+  public void startLifecycle_customVectorEngine_enqueuesCatalogAndStaged() throws Exception {
     ConfigStateMocks mocks = ConfigStateMocks.create();
-    when(mocks.indexFactory.isReadyToInitialize(any())).thenReturn(true);
     var liveDef = customVectorEngineDefinitionGeneration();
     var stagedDef = liveDef.incrementUser(liveDef.getIndexDefinition());
     IndexGeneration live = IndexGenerationFactory.getIndexGeneration(mocks.indexFactory, liveDef);
@@ -1574,181 +1669,6 @@ public class DefaultConfigManagerTest {
 
     verify(mocks.lifecycleManager).add(live);
     verify(mocks.lifecycleManager).add(staged);
-  }
-
-  @Test
-  public void startLifecycle_unreadyCustomVectorEngine_skipsCatalogAndStaged() throws Exception {
-    ConfigStateMocks mocks = ConfigStateMocks.create();
-    // Mockito boolean defaults leave isReadyToInitialize false.
-    var liveDef = customVectorEngineDefinitionGeneration();
-    var stagedDef = liveDef.incrementUser(liveDef.getIndexDefinition());
-    IndexGeneration live = IndexGenerationFactory.getIndexGeneration(mocks.indexFactory, liveDef);
-    IndexGeneration staged =
-        IndexGenerationFactory.getIndexGeneration(mocks.indexFactory, stagedDef);
-    mocks.indexCatalog.addIndex(live);
-    mocks.staged.addIndex(staged);
-    mocks.clearInvocations();
-
-    DefaultConfigManager.startLifecycle(mocks.configState);
-
-    verify(mocks.lifecycleManager, never()).add(any());
-  }
-
-  @Test
-  public void promoteReadyIndexes_readyDeferredCatalogIndex_enqueuesOnce() throws Exception {
-    DefaultConfigManagerMocks mocks = DefaultConfigManagerMocks.create();
-    var definitionGeneration = customVectorEngineDefinitionGeneration();
-    IndexActions.withReplication(mocks.mockedDependencies.configState)
-        .addNewIndexes(List.of(definitionGeneration));
-    verify(mocks.lifecycleManager, never()).add(any());
-
-    when(mocks.indexFactory.isReadyToInitialize(any())).thenReturn(true);
-    mocks.clearInvocations();
-
-    mocks.configManager.promoteReadyIndexes();
-
-    verify(mocks.lifecycleManager, times(1)).add(any());
-
-    mocks.clearInvocations();
-    mocks.configManager.promoteReadyIndexes();
-    verify(mocks.lifecycleManager, never()).add(any());
-  }
-
-  @Test
-  public void promoteReadyIndexes_readyDeferredStagedIndex_enqueues() throws Exception {
-    DefaultConfigManagerMocks mocks = DefaultConfigManagerMocks.create();
-    when(mocks.indexFactory.isReadyToInitialize(any())).thenReturn(true);
-    var definitionGeneration = customVectorEngineDefinitionGeneration();
-    IndexActions.withReplication(mocks.mockedDependencies.configState)
-        .addNewIndexes(List.of(definitionGeneration));
-    mocks.waitForIndexInitialization(definitionGeneration.getGenerationId());
-    mocks.clearInvocations();
-
-    when(mocks.indexFactory.isReadyToInitialize(any())).thenReturn(false);
-    var stagedDefinitionGeneration =
-        definitionGeneration.incrementUser(definitionGeneration.getIndexDefinition());
-    IndexActions.withReplication(mocks.mockedDependencies.configState)
-        .addStagedIndex(stagedDefinitionGeneration);
-    verify(mocks.lifecycleManager, never()).add(any());
-
-    when(mocks.indexFactory.isReadyToInitialize(any())).thenReturn(true);
-    mocks.clearInvocations();
-    mocks.configManager.promoteReadyIndexes();
-
-    verify(mocks.lifecycleManager, times(1)).add(any());
-  }
-
-  @Test
-  public void promoteReadyIndexes_unready_isNoOp() throws Exception {
-    DefaultConfigManagerMocks mocks = DefaultConfigManagerMocks.create();
-    IndexActions.withReplication(mocks.mockedDependencies.configState)
-        .addNewIndexes(List.of(customVectorEngineDefinitionGeneration()));
-    mocks.clearInvocations();
-
-    mocks.configManager.promoteReadyIndexes();
-
-    verify(mocks.lifecycleManager, never()).add(any());
-  }
-
-  @Test
-  public void promoteReadyIndexes_alreadyInLifecycle_isNoOp() throws Exception {
-    DefaultConfigManagerMocks mocks = DefaultConfigManagerMocks.create();
-    when(mocks.indexFactory.isReadyToInitialize(any())).thenReturn(true);
-    var definitionGeneration = customVectorEngineDefinitionGeneration();
-    IndexActions.withReplication(mocks.mockedDependencies.configState)
-        .addNewIndexes(List.of(definitionGeneration));
-    mocks.clearInvocations();
-
-    mocks.configManager.promoteReadyIndexes();
-
-    verify(mocks.lifecycleManager, never()).add(any());
-  }
-
-  @Test
-  public void promoteReadyIndexes_nonzeroAttempt_neverPromotesEvenAfterRepeatedSweeps()
-      throws Exception {
-    DefaultConfigManagerMocks mocks = DefaultConfigManagerMocks.create();
-    var definitionGeneration = customVectorEngineDefinitionGeneration().incrementAttempt();
-    IndexActions.withReplication(mocks.mockedDependencies.configState)
-        .addNewIndexes(List.of(definitionGeneration));
-    verify(mocks.lifecycleManager, never()).add(any());
-
-    // Even if a naive stub returns true, the factory under test for attempt>0 must refuse. Drive
-    // the real readiness contract: unready forever for nonzero attempt.
-    when(mocks.indexFactory.isReadyToInitialize(any())).thenReturn(false);
-    mocks.clearInvocations();
-
-    mocks.configManager.promoteReadyIndexes();
-    mocks.configManager.promoteReadyIndexes();
-    mocks.configManager.promoteReadyIndexes();
-
-    verify(mocks.lifecycleManager, never()).add(any());
-    Assert.assertFalse(mocks.lifecycleManager.contains(definitionGeneration.getGenerationId()));
-  }
-
-  @Test
-  public void promoteReadyIndexes_stagedNonzeroAttempt_neverPromotesAfterRepeatedSweeps()
-      throws Exception {
-    DefaultConfigManagerMocks mocks = DefaultConfigManagerMocks.create();
-    when(mocks.indexFactory.isReadyToInitialize(any())).thenReturn(true);
-    var live = customVectorEngineDefinitionGeneration();
-    IndexActions.withReplication(mocks.mockedDependencies.configState).addNewIndexes(List.of(live));
-    mocks.waitForIndexInitialization(live.getGenerationId());
-    mocks.clearInvocations();
-
-    var staged = live.incrementUser(live.getIndexDefinition()).incrementAttempt();
-    when(mocks.indexFactory.isReadyToInitialize(any())).thenReturn(false);
-    IndexActions.withReplication(mocks.mockedDependencies.configState).addStagedIndex(staged);
-    verify(mocks.lifecycleManager, never()).add(any());
-    mocks.clearInvocations();
-
-    mocks.configManager.promoteReadyIndexes();
-    mocks.configManager.promoteReadyIndexes();
-
-    verify(mocks.lifecycleManager, never()).add(any());
-    Assert.assertFalse(mocks.lifecycleManager.contains(staged.getGenerationId()));
-  }
-
-  @Test
-  public void promoteReadyIndexes_readinessLossDoesNotUnenqueueAlreadyAddedIndex()
-      throws Exception {
-    DefaultConfigManagerMocks mocks = DefaultConfigManagerMocks.create();
-    when(mocks.indexFactory.isReadyToInitialize(any())).thenReturn(true);
-    var definitionGeneration = customVectorEngineDefinitionGeneration();
-    IndexActions.withReplication(mocks.mockedDependencies.configState)
-        .addNewIndexes(List.of(definitionGeneration));
-    Assert.assertTrue(mocks.lifecycleManager.contains(definitionGeneration.getGenerationId()));
-    mocks.waitForIndexInitialization(definitionGeneration.getGenerationId());
-
-    // If readiness later flips false, an already-enqueued index must stay in the lifecycle.
-    when(mocks.indexFactory.isReadyToInitialize(any())).thenReturn(false);
-    mocks.clearInvocations();
-    mocks.configManager.promoteReadyIndexes();
-
-    verify(mocks.lifecycleManager, never()).add(any());
-    verify(mocks.lifecycleManager, never()).dropIndex(any());
-    Assert.assertTrue(mocks.lifecycleManager.contains(definitionGeneration.getGenerationId()));
-  }
-
-  @Test
-  public void update_promotesReadyIndexesAsBackstop() throws Exception {
-    DefaultConfigManagerMocks mocks = DefaultConfigManagerMocks.create();
-    var definitionGeneration = customVectorEngineDefinitionGeneration();
-    IndexActions.withReplication(mocks.mockedDependencies.configState)
-        .addNewIndexes(List.of(definitionGeneration));
-    verify(mocks.lifecycleManager, never()).add(any());
-
-    when(mocks.indexFactory.isReadyToInitialize(any())).thenReturn(true);
-    mocks.clearInvocations();
-
-    mocks.configManager.update(
-        List.of((VectorIndexDefinition) definitionGeneration.getIndexDefinition()),
-        emptyList(),
-        emptyList(),
-        emptySet(),
-        emptySet());
-
-    verify(mocks.lifecycleManager, times(1)).add(any());
   }
 
   @Test

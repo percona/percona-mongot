@@ -7,13 +7,21 @@ import com.google.errorprone.annotations.Var;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.xgen.mongot.catalogservice.CatalogAccessGuard;
 import com.xgen.mongot.catalogservice.IndexStatsEntryMapper;
+import com.xgen.mongot.catalogservice.IndexStatusMapper;
 import com.xgen.mongot.catalogservice.MetadataService;
 import com.xgen.mongot.catalogservice.MetadataServiceException;
 import com.xgen.mongot.catalogservice.TopologyMismatchException;
 import com.xgen.mongot.catalogservice.schema.IndexStatsEntry;
+import com.xgen.mongot.catalogservice.schema.IndexStatusP;
 import com.xgen.mongot.catalogservice.schema.ServerStateEntry;
 import com.xgen.mongot.config.manager.CachedIndexInfoProvider;
+import com.xgen.mongot.config.manager.IncompatibleLatestIndex;
+import com.xgen.mongot.config.manager.IncompatibleLatestIndexInfos;
+import com.xgen.mongot.config.manager.QuarantinedIndex;
+import com.xgen.mongot.config.manager.QuarantinedIndexInfos;
 import com.xgen.mongot.index.IndexInformation;
+import com.xgen.mongot.index.definition.IndexDefinition;
+import com.xgen.mongot.index.status.IndexStatus;
 import com.xgen.mongot.util.Crash;
 import com.xgen.mongot.util.concurrent.Executors;
 import com.xgen.mongot.util.concurrent.NamedScheduledExecutorService;
@@ -29,7 +37,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.stream.Collectors;
+import org.bson.types.ObjectId;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,6 +52,14 @@ public class CommunityMetadataUpdater {
   private static final Logger LOG = LoggerFactory.getLogger(CommunityMetadataUpdater.class);
 
   private static final Duration ATTEMPT_TO_REMOVE_STALE_SERVER_FREQUENCY = Duration.ofHours(1);
+
+  /** Matches the prefix the Atlas conf call uses in {@code ConfCallRequestQuarantinedIndex}. */
+  private static final String INIT_PARSE_FAILURE_MESSAGE_PREFIX = "INIT_PARSE_FAILURE: ";
+
+  private static final String QUARANTINE_MESSAGE_GUIDANCE =
+      "This index configuration cannot be understood by the current mongot version. To resolve"
+          + " either revert back to the previous version or update the index in the current"
+          + " version. Specific failure: ";
 
   private final CommunityServerInfo serverInfo;
   private final MetadataService metadataService;
@@ -288,6 +306,9 @@ public class CommunityMetadataUpdater {
    *   <li>If an index was deleted, removes the indexStats entry from metadata.
    *   <li>If an index definition or state changes, updates the existing metadata object.
    *   <li>If an index was unchanged since the last run, does nothing.
+   *   <li>If an index is quarantined, keeps its entry, rewritten as FAILED with the parse error.
+   *   <li>If an index's latest authoritative definition is unparseable, synthesizes a FAILED
+   *       detailed status for it from the definition carried in memory.
    * </ol>
    */
   private void updateIndexStats() {
@@ -315,8 +336,31 @@ public class CommunityMetadataUpdater {
                           "Duplicate index stats entries for a given key");
                     }));
 
+    QuarantinedIndexInfos quarantinedIndexInfos = this.indexInfoProvider.getQuarantinedIndexInfos();
+    if (!quarantinedIndexInfos.isEmpty()) {
+      try {
+        mergeQuarantinedIndexStats(indexStatsEntries, quarantinedIndexInfos);
+      } catch (MetadataServiceException e) {
+        // Skip the tick rather than let the delete-diff drop rows we cannot rebuild.
+        LOG.warn(
+            "error reading existing index stats for quarantined indexes; skipping index stats"
+                + " update",
+            e);
+        return;
+      }
+    }
+
+    // Runs after the quarantine merge, so the substitution operates on the merged row.
+    IncompatibleLatestIndexInfos latestIndexInfos =
+        this.indexInfoProvider.getIncompatibleLatestIndexInfos();
+    if (!latestIndexInfos.isEmpty()) {
+      mergeIncompatibleLatestIndexes(indexStatsEntries, latestIndexInfos);
+    }
+
     // Find indexes that are in the cache but no longer returned by the indexInfoProvider to delete
-    // from metadata.
+    // from metadata. A quarantined index is in indexStatsEntries only when its stored definition
+    // was
+    // matched and rewritten; one whose definition could not be matched is deleted here.
     Set<IndexStatsEntry.IndexStatsKey> indexStatsToDelete =
         this.indexStatsCache.keySet().stream()
             .filter(i -> !indexStatsEntries.containsKey(i))
@@ -352,6 +396,206 @@ public class CommunityMetadataUpdater {
       // eventually consistent.
       LOG.warn("error updating index stats", e);
     }
+  }
+
+  /**
+   * Reads this server's existing rows and rewrites the entries of quarantined indexes. The updater
+   * is the only writer of these rows, so the read-then-write has no concurrent writer to race.
+   */
+  private void mergeQuarantinedIndexStats(
+      Map<IndexStatsEntry.IndexStatsKey, IndexStatsEntry> indexStatsEntries,
+      QuarantinedIndexInfos quarantinedIndexInfos)
+      throws MetadataServiceException {
+    Map<ObjectId, IndexStatsEntry> existingByIndexId =
+        this.metadataService
+            .getIndexStats()
+            .list(IndexStatsEntry.serverIdFilter(this.serverInfo.id()))
+            .stream()
+            .collect(
+                Collectors.toMap(entry -> entry.key().indexId(), Function.identity(), (a, b) -> a));
+    Map<ObjectId, QuarantinedIndex> liveByIndexId = byIndexId(quarantinedIndexInfos.liveIndexes());
+    Map<ObjectId, QuarantinedIndex> stagedByIndexId =
+        byIndexId(quarantinedIndexInfos.stagedIndexes());
+
+    for (ObjectId indexId : quarantinedIndexInfos.indexIds()) {
+      mergeQuarantinedIndex(
+          indexStatsEntries,
+          existingByIndexId.get(indexId),
+          indexId,
+          Optional.ofNullable(liveByIndexId.get(indexId)),
+          Optional.ofNullable(stagedByIndexId.get(indexId)));
+    }
+  }
+
+  private static Map<ObjectId, QuarantinedIndex> byIndexId(List<QuarantinedIndex> indexes) {
+    return indexes.stream()
+        .collect(Collectors.toMap(QuarantinedIndex::indexId, Function.identity(), (a, b) -> a));
+  }
+
+  /**
+   * Rewrites the stored entry for an index whose live and/or staged generation is quarantined. A
+   * slot keeps the stored definition whose version matches (the live generation may sit in staged
+   * after a promotion); if no slot matches, the row is deleted rather than left stale.
+   */
+  private void mergeQuarantinedIndex(
+      Map<IndexStatsEntry.IndexStatsKey, IndexStatsEntry> indexStatsEntries,
+      IndexStatsEntry existing,
+      ObjectId indexId,
+      Optional<QuarantinedIndex> live,
+      Optional<QuarantinedIndex> staged) {
+    IndexStatsEntry.IndexStatsKey key =
+        new IndexStatsEntry.IndexStatsKey(this.serverInfo.id(), indexId);
+    IndexStatsEntry current = indexStatsEntries.get(key);
+
+    Optional<IndexStatsEntry.DetailedIndexStats> storedMain =
+        existing == null ? Optional.empty() : existing.mainIndex();
+    Optional<IndexStatsEntry.DetailedIndexStats> storedStaged =
+        existing == null ? Optional.empty() : existing.stagedIndex();
+
+    boolean liveInMain = live.map(q -> carries(storedMain, q.definitionVersion())).orElse(false);
+    boolean liveInStaged =
+        live.map(q -> carries(storedStaged, q.definitionVersion())).orElse(false);
+    Optional<IndexStatsEntry.DetailedIndexStats> liveSlot =
+        liveInMain ? storedMain : liveInStaged ? storedStaged : Optional.empty();
+    // A stored staged definition that matched the live generation is the live generation's.
+    boolean liveGenerationInStagedSlot = liveInStaged && !liveInMain;
+
+    boolean stagedInStaged =
+        staged.map(q -> carries(storedStaged, q.definitionVersion())).orElse(false);
+    Optional<IndexStatsEntry.DetailedIndexStats> stagedSlot =
+        stagedInStaged && !liveGenerationInStagedSlot ? storedStaged : Optional.empty();
+
+    if (live.isPresent() && liveSlot.isEmpty()) {
+      logUnreportedQuarantine(live.get(), "live");
+    }
+    if (staged.isPresent() && stagedSlot.isEmpty()) {
+      logUnreportedQuarantine(staged.get(), "staged");
+    }
+
+    if (current == null && liveSlot.isEmpty() && stagedSlot.isEmpty()) {
+      return;
+    }
+
+    IndexDefinition.Type type = current != null ? current.type() : existing.type();
+    Optional<IndexStatsEntry.DetailedIndexStats> mainIndex =
+        live.isPresent()
+            ? quarantinedSlot(liveSlot, live.get())
+            : Optional.ofNullable(current).flatMap(IndexStatsEntry::mainIndex);
+    Optional<IndexStatsEntry.DetailedIndexStats> stagedIndex =
+        staged.isPresent()
+            ? quarantinedSlot(stagedSlot, staged.get())
+            : Optional.ofNullable(current).flatMap(IndexStatsEntry::stagedIndex);
+
+    indexStatsEntries.put(key, new IndexStatsEntry(key, type, mainIndex, stagedIndex));
+  }
+
+  private static boolean carries(
+      Optional<IndexStatsEntry.DetailedIndexStats> slot, Optional<Long> version) {
+    return slot.map(
+            stored ->
+                IndexDefinition.getDefinitionVersionFromBson(stored.definition()).equals(version))
+        .orElse(false);
+  }
+
+  private static Optional<IndexStatsEntry.DetailedIndexStats> quarantinedSlot(
+      Optional<IndexStatsEntry.DetailedIndexStats> slot, QuarantinedIndex quarantinedIndex) {
+    return slot.map(
+        stored -> IndexStatsEntryMapper.quarantined(stored, quarantineMessage(quarantinedIndex)));
+  }
+
+  /**
+   * Rewrites the entries of indexes whose latest authoritative definition could not be parsed,
+   * substituting a FAILED detailed status synthesized from the definition carried in memory: into
+   * the staged slot when this server holds a live main index, otherwise into the main slot. A
+   * server whose main is DOES_NOT_EXIST does not host the collection - it has no build to have
+   * failed, so its row is left alone and the FAILED comes from the hosting server. Mirrors what
+   * Atlas reports for invalid indexes.
+   */
+  private void mergeIncompatibleLatestIndexes(
+      Map<IndexStatsEntry.IndexStatsKey, IndexStatsEntry> indexStatsEntries,
+      IncompatibleLatestIndexInfos latestIndexInfos) {
+    for (IncompatibleLatestIndex latestIndex : latestIndexInfos.latestIndexes()) {
+      IndexStatsEntry.IndexStatsKey key =
+          new IndexStatsEntry.IndexStatsKey(this.serverInfo.id(), latestIndex.indexId());
+      Optional<IndexStatsEntry> current = Optional.ofNullable(indexStatsEntries.get(key));
+
+      boolean mainDoesNotExist = current.isPresent() && mainDoesNotExist(current.get());
+      // The tail only makes sense when the main index is actually serving queries; a quarantined
+      // or failed main is not a "last valid index".
+      boolean servingQueries = current.map(CommunityMetadataUpdater::mainServiceable).orElse(false);
+      String message = invalidDefinitionMessage(latestIndex, servingQueries);
+      IndexStatsEntry.DetailedIndexStats synthesized =
+          synthesizedFailedStatus(latestIndex, message);
+
+      IndexDefinition.Type type = current.map(IndexStatsEntry::type).orElse(latestIndex.type());
+
+      if (current.isEmpty()) {
+        indexStatsEntries.put(
+            key, new IndexStatsEntry(key, type, Optional.of(synthesized), Optional.empty()));
+      } else if (!mainDoesNotExist) {
+        indexStatsEntries.put(
+            key,
+            new IndexStatsEntry(key, type, current.get().mainIndex(), Optional.of(synthesized)));
+      }
+      // mainDoesNotExist: this server does not host the collection; its row is left untouched.
+    }
+  }
+
+  /** Whether the row's main index is actually serving queries — the "last valid index". */
+  private static boolean mainServiceable(IndexStatsEntry entry) {
+    return entry
+        .mainIndex()
+        .map(IndexStatsEntry.DetailedIndexStats::status)
+        .map(IndexStatusP::statusCode)
+        .map(status -> IndexStatus.canServiceQueries(IndexStatusMapper.fromPersisted(status)))
+        .orElse(false);
+  }
+
+  private static boolean mainDoesNotExist(IndexStatsEntry entry) {
+    return entry
+        .mainIndex()
+        .map(IndexStatsEntry.DetailedIndexStats::status)
+        .map(IndexStatusP::statusCode)
+        .map(IndexStatusMapper::fromPersisted)
+        .filter(status -> status != IndexStatus.StatusCode.DOES_NOT_EXIST)
+        .isEmpty();
+  }
+
+  private static IndexStatsEntry.DetailedIndexStats synthesizedFailedStatus(
+      IncompatibleLatestIndex latestIndex, String message) {
+    return new IndexStatsEntry.DetailedIndexStats(
+        IndexStatusMapper.toPersisted(IndexStatus.failed(message)),
+        latestIndex.definition(),
+        latestIndex.userDefinition(),
+        Optional.empty());
+  }
+
+  private static String invalidDefinitionMessage(
+      IncompatibleLatestIndex latestIndex, boolean servingQueries) {
+    String message = IndexStatus.INVALID_DEFINITION_MESSAGE_PREFIX + latestIndex.parseError();
+    // Matching the Atlas tail, but only when the main index is actually serving queries.
+    return servingQueries ? message + ". You are still using your last valid index." : message;
+  }
+
+  private static void logUnreportedQuarantine(
+      QuarantinedIndex quarantinedIndex, String journalState) {
+    LOG.atWarn()
+        .addKeyValue("indexId", quarantinedIndex.indexId())
+        .addKeyValue("name", quarantinedIndex.name())
+        .addKeyValue("database", quarantinedIndex.database())
+        .addKeyValue("journalState", journalState)
+        .addKeyValue("definitionVersion", quarantinedIndex.definitionVersion())
+        .addKeyValue("parseError", quarantinedIndex.parseError())
+        .log(
+            "No stored definition matches the quarantined "
+                + journalState
+                + " index's version; deleting its index stats row");
+  }
+
+  private static String quarantineMessage(QuarantinedIndex quarantinedIndex) {
+    return INIT_PARSE_FAILURE_MESSAGE_PREFIX
+        + QUARANTINE_MESSAGE_GUIDANCE
+        + quarantinedIndex.parseError();
   }
 
   /** Delegates dropped-collection AIC cleanup to {@link DroppedCollectionIndexCleaner}. */

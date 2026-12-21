@@ -44,15 +44,18 @@ public enum DynamicFeatureFlags {
   /**
    * Gates embeddedDocument-scoped facets (CLOUDP-413034): a facet carrying an inline {@code
    * embeddedDocument: {path, operator}} block counts only the matching children of that operator,
-   * deduplicated to the root document (each root at most once per bucket).
+   * deduplicated to the root document (each root at most once per bucket). Fallback {@code true} so
+   * the feature is on by default; the flag is still evaluated per group, so a rollout can disable
+   * it.
    */
-  ENABLE_EMBEDDED_SCOPED_FACET("mongot.featureFlag.enableEmbeddedScopedFacet", false),
+  ENABLE_EMBEDDED_SCOPED_FACET("mongot.featureFlag.enableEmbeddedScopedFacet", true),
   /**
    * Gates embeddedDocument-scoped sort (CLOUDP-413034): a sort key carrying an inline {@code
    * embeddedDocument: {path, operator}} block orders each root by a value reduced (MIN ascending /
-   * MAX descending) over only the matching children of that operator.
+   * MAX descending) over only the matching children of that operator. Fallback {@code true} so the
+   * feature is on by default; the flag is still evaluated per group, so a rollout can disable it.
    */
-  ENABLE_EMBEDDED_SCOPED_SORT("mongot.featureFlag.enableEmbeddedScopedSort", false),
+  ENABLE_EMBEDDED_SCOPED_SORT("mongot.featureFlag.enableEmbeddedScopedSort", true),
   ENABLE_TOTAL_FACET_BUCKETS("mongot.featureFlag.enableTotalFacetBuckets", false),
   /**
    * When enabled, a search aggregation query is rejected at plan time if the requested bucket space
@@ -99,6 +102,12 @@ public enum DynamicFeatureFlags {
    * elapses. When disabled, the deadline is ignored and queries run to completion.
    */
   VECTOR_SEARCH_QUERY_TIMEOUT("mongot.featureFlag.enableVectorSearchQueryTimeout", false),
+  /**
+   * When enabled, {@code $search} and {@code $searchMeta} enforce the wall-clock deadline ({@code
+   * deadlineTimestampMs}) supplied by mongod, failing the query with a timeout error once it
+   * elapses. When disabled, the deadline is ignored and queries run to completion.
+   */
+  SEARCH_QUERY_TIMEOUT("mongot.featureFlag.enableSearchQueryTimeout", false),
   /**
    * When enabled, parks (closes) the change-stream cursor of an index that has seen no change
    * events for the configured inactivity threshold, and reactivates it when activity resumes. Gates
@@ -197,12 +206,29 @@ public enum DynamicFeatureFlags {
    */
   SEARCH_AGGREGATION_BUCKET_LIMIT("mongot.featureFlag.enableSearchAggregationBucketLimit", true),
   /**
+   * When enabled, mongot counts qualifying queries into the per-index {@code
+   * numHighCardinalityAggQueries} metric (the source of the high-cardinality search aggregation
+   * alert). Off by default, so nothing is counted until the control plane enables it; disabling it
+   * again drops the metric's rate to zero and resolves any open alert on it. Does not affect
+   * bucket-limit rejection itself, which has its own flag. Evaluated cluster-invariantly, so the
+   * control-plane definition must use a cluster-invariant scope (e.g. {@code group}).
+   */
+  HIGH_CARDINALITY_AGG_METRIC("mongot.featureFlag.enableHighCardinalityAggMetric", false),
+  /**
    * When enabled, range queries on a field matching the index's primary sort field use Lucene's
    * {@code IndexSortSortedNumericDocValuesRangeQuery} to skip segments/blocks outside the query
    * bounds via binary search over the sort order, instead of a full scan. Off by default.
    */
   INDEX_SORT_RANGE_QUERY_OPTIMIZATION_ENABLED(
-      "mongot.featureFlag.indexSortRangeQueryOptimizationEnabled", false);
+      "mongot.featureFlag.indexSortRangeQueryOptimizationEnabled", false),
+  /**
+   * When enabled, exact ({@code $vectorSearch}, {@code exact: true}) vector search routes through
+   * {@link com.xgen.mongot.index.lucene.query.custom.FullScanVectorSearchQuery}'s off-heap bulk
+   * scoring instead of the legacy per-document {@code ExactVectorSearchQuery} scorer. Off by
+   * default; enable to roll the optimization out, disable as a kill switch. Toggling requires no
+   * reindex; the on-disk format is unchanged.
+   */
+  EXACT_VECTOR_SEARCH_BULK_SCORING("mongot.featureFlag.enableExactVectorSearchBulkScoring", false);
 
   private final String name;
   private final boolean fallback;

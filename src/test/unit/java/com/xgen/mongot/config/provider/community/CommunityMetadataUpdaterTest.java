@@ -20,23 +20,32 @@ import static org.mockito.Mockito.when;
 import com.mongodb.MongoException;
 import com.xgen.mongot.catalogservice.CatalogAccessGuard;
 import com.xgen.mongot.catalogservice.IndexStats;
+import com.xgen.mongot.catalogservice.IndexStatsEntryMapper;
 import com.xgen.mongot.catalogservice.IndexStatusMapper;
 import com.xgen.mongot.catalogservice.MetadataService;
 import com.xgen.mongot.catalogservice.MetadataServiceException;
 import com.xgen.mongot.catalogservice.ServerState;
 import com.xgen.mongot.catalogservice.TopologyMismatchException;
 import com.xgen.mongot.catalogservice.schema.IndexStatsEntry;
+import com.xgen.mongot.catalogservice.schema.IndexStatusP;
 import com.xgen.mongot.catalogservice.schema.ServerStateEntry;
+import com.xgen.mongot.config.backup.JournalEntryIdentity;
 import com.xgen.mongot.config.manager.CachedIndexInfoProvider;
+import com.xgen.mongot.config.manager.IncompatibleLatestIndex;
+import com.xgen.mongot.config.manager.IncompatibleLatestIndexInfos;
+import com.xgen.mongot.config.manager.QuarantinedIndex;
+import com.xgen.mongot.config.manager.QuarantinedIndexInfos;
 import com.xgen.mongot.index.AggregatedIndexMetrics;
 import com.xgen.mongot.index.IndexDetailedStatus;
 import com.xgen.mongot.index.IndexInformation;
 import com.xgen.mongot.index.definition.IndexDefinition;
+import com.xgen.mongot.index.definition.IndexDefinitionGeneration;
 import com.xgen.mongot.index.definition.SearchIndexDefinition;
 import com.xgen.mongot.index.definition.VectorIndexDefinition;
 import com.xgen.mongot.index.definition.ViewDefinition;
 import com.xgen.mongot.index.status.IndexStatus;
 import com.xgen.mongot.index.version.Generation;
+import com.xgen.mongot.server.command.management.definition.common.UserIndexDefinitionMapper;
 import com.xgen.mongot.util.mongodb.CheckedMongoException;
 import com.xgen.mongot.util.mongodb.MongoDbMetadataClient;
 import com.xgen.testing.mongot.index.definition.SearchIndexDefinitionBuilder;
@@ -89,6 +98,11 @@ public class CommunityMetadataUpdaterTest {
     when(this.serverState.updateOne(any(), any())).thenReturn(true);
     // Default: no active/stale servers
     when(this.serverState.list(any())).thenReturn(List.of());
+    // Default: no quarantined indexes
+    when(this.indexInfoProvider.getQuarantinedIndexInfos()).thenReturn(QuarantinedIndexInfos.EMPTY);
+    // Default: no unparseable latest indexes
+    when(this.indexInfoProvider.getIncompatibleLatestIndexInfos())
+        .thenReturn(IncompatibleLatestIndexInfos.EMPTY);
     this.heartbeater =
         new CommunityMetadataUpdater(
             this.serverInfo,
@@ -427,6 +441,10 @@ public class CommunityMetadataUpdaterTest {
     assertEquals(this.serverInfo.id(), entry.key().serverId());
     assertEquals(indexId, entry.key().indexId());
     assertEquals(IndexDefinition.Type.SEARCH, entry.type());
+    assertTrue(entry.mainIndex().isPresent());
+    assertEquals(
+        Optional.of(UserIndexDefinitionMapper.toExternal(searchDef).toBson()),
+        entry.mainIndex().get().userDefinition());
   }
 
   @Test
@@ -453,6 +471,10 @@ public class CommunityMetadataUpdaterTest {
     assertEquals(this.serverInfo.id(), entry.key().serverId());
     assertEquals(indexId, entry.key().indexId());
     assertEquals(IndexDefinition.Type.VECTOR_SEARCH, entry.type());
+    assertTrue(entry.mainIndex().isPresent());
+    assertEquals(
+        Optional.of(UserIndexDefinitionMapper.toExternal(vectorDef).toBson()),
+        entry.mainIndex().get().userDefinition());
   }
 
   @Test
@@ -723,10 +745,568 @@ public class CommunityMetadataUpdaterTest {
     verify(this.indexInfoProvider, times(2)).refreshIndexInfos();
   }
 
+  @Test
+  public void run_quarantinedLiveIndex_rewritesRowAsFailedPreservingDefinition() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition searchDef = createSearchIndexDefinition(indexId);
+    IndexInformation indexInfo =
+        createSearchIndexInformation(searchDef, new IndexStatus(IndexStatus.StatusCode.STEADY));
+    IndexStatsEntry existingRow =
+        IndexStatsEntryMapper.fromIndexInformation(indexInfo, this.serverInfo.id());
+
+    when(this.indexStats.list(any())).thenReturn(List.of(existingRow));
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getQuarantinedIndexInfos())
+        .thenReturn(new QuarantinedIndexInfos(List.of(quarantinedIndex(searchDef)), List.of()));
+
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry>> entriesCaptor = ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats).upsertAll(entriesCaptor.capture());
+    Set<IndexStatsEntry> upserted = entriesCaptor.getValue();
+    assertEquals(1, upserted.size());
+    IndexStatsEntry entry = upserted.stream().findFirst().orElseThrow();
+    assertEquals(this.serverInfo.id(), entry.key().serverId());
+    assertEquals(indexId, entry.key().indexId());
+    assertEquals(IndexDefinition.Type.SEARCH, entry.type());
+    assertTrue(entry.mainIndex().isPresent());
+    assertEquals(IndexStatusP.StatusCode.FAILED, entry.mainIndex().get().status().statusCode());
+    assertEquals(
+        Optional.of(expectedQuarantineMessage()), entry.mainIndex().get().status().message());
+    assertEquals(existingRow.mainIndex().get().definition(), entry.mainIndex().get().definition());
+    assertEquals(
+        existingRow.mainIndex().get().userDefinition(), entry.mainIndex().get().userDefinition());
+    assertFalse(entry.stagedIndex().isPresent());
+
+    ArgumentCaptor<Set<IndexStatsEntry.IndexStatsKey>> keysCaptor =
+        ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats).deleteAll(keysCaptor.capture());
+    assertTrue("the quarantined row must not be deleted", keysCaptor.getValue().isEmpty());
+  }
+
+  @Test
+  public void run_quarantinedLiveIndex_unchangedOnSubsequentTick() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition searchDef = createSearchIndexDefinition(indexId);
+    IndexInformation indexInfo =
+        createSearchIndexInformation(searchDef, new IndexStatus(IndexStatus.StatusCode.STEADY));
+    IndexStatsEntry existingRow =
+        IndexStatsEntryMapper.fromIndexInformation(indexInfo, this.serverInfo.id());
+
+    when(this.indexStats.list(any())).thenReturn(List.of(existingRow));
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getQuarantinedIndexInfos())
+        .thenReturn(new QuarantinedIndexInfos(List.of(quarantinedIndex(searchDef)), List.of()));
+
+    this.heartbeater.run();
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry>> entriesCaptor = ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats, times(2)).upsertAll(entriesCaptor.capture());
+    // The first tick rewrites the row; the second finds it unchanged and writes nothing.
+    assertEquals(1, entriesCaptor.getAllValues().get(0).size());
+    assertTrue(entriesCaptor.getAllValues().get(1).isEmpty());
+  }
+
+  @Test
+  public void run_quarantineCleared_deletesRowWhenIndexDropped() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition searchDef = createSearchIndexDefinition(indexId);
+    IndexInformation indexInfo =
+        createSearchIndexInformation(searchDef, new IndexStatus(IndexStatus.StatusCode.STEADY));
+    IndexStatsEntry existingRow =
+        IndexStatsEntryMapper.fromIndexInformation(indexInfo, this.serverInfo.id());
+
+    when(this.indexStats.list(any())).thenReturn(List.of(existingRow));
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getQuarantinedIndexInfos())
+        .thenReturn(new QuarantinedIndexInfos(List.of(quarantinedIndex(searchDef)), List.of()));
+
+    this.heartbeater.run();
+
+    // Quarantine cleared and the index is gone.
+    when(this.indexInfoProvider.getQuarantinedIndexInfos()).thenReturn(QuarantinedIndexInfos.EMPTY);
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry.IndexStatsKey>> keysCaptor =
+        ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats, times(2)).deleteAll(keysCaptor.capture());
+    assertTrue("nothing is deleted while quarantined", keysCaptor.getAllValues().get(0).isEmpty());
+    Set<IndexStatsEntry.IndexStatsKey> secondTickDeletes = keysCaptor.getAllValues().get(1);
+    assertEquals(1, secondTickDeletes.size());
+    assertEquals(indexId, secondTickDeletes.stream().findFirst().orElseThrow().indexId());
+  }
+
+  @Test
+  public void run_quarantinedIndexWithoutExistingRow_isNotWritten() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition searchDef = createSearchIndexDefinition(indexId);
+
+    when(this.indexStats.list(any())).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getQuarantinedIndexInfos())
+        .thenReturn(new QuarantinedIndexInfos(List.of(quarantinedIndex(searchDef)), List.of()));
+
+    this.heartbeater.run();
+
+    verify(this.indexStats).upsertAll(Collections.emptySet());
+    verify(this.indexStats).deleteAll(Collections.emptySet());
+  }
+
+  @Test
+  public void run_quarantinedStagedIndex_rewritesStagedSlotAndKeepsFreshMain() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition searchDef = createSearchIndexDefinition(indexId);
+    // Main and staged generations, before the staged one was quarantined.
+    IndexStatsEntry existingRow =
+        new IndexStatsEntry(
+            new IndexStatsEntry.IndexStatsKey(this.serverInfo.id(), indexId),
+            IndexDefinition.Type.SEARCH,
+            Optional.of(detailedIndexStats(searchDef, IndexStatus.StatusCode.STEADY)),
+            Optional.of(detailedIndexStats(searchDef, IndexStatus.StatusCode.INITIAL_SYNC)));
+    // Only the live generation is in the index infos.
+    IndexInformation indexInfo =
+        createSearchIndexInformation(searchDef, new IndexStatus(IndexStatus.StatusCode.STEADY));
+
+    when(this.indexStats.list(any())).thenReturn(List.of(existingRow));
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(List.of(indexInfo));
+    when(this.indexInfoProvider.getQuarantinedIndexInfos())
+        .thenReturn(new QuarantinedIndexInfos(List.of(), List.of(quarantinedIndex(searchDef))));
+
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry>> entriesCaptor = ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats).upsertAll(entriesCaptor.capture());
+    IndexStatsEntry entry = entriesCaptor.getValue().stream().findFirst().orElseThrow();
+    // Main keeps the freshly computed entry; staged is rewritten as quarantined.
+    assertTrue(entry.mainIndex().isPresent());
+    assertEquals(IndexStatusP.StatusCode.STEADY, entry.mainIndex().get().status().statusCode());
+    assertTrue(entry.stagedIndex().isPresent());
+    assertEquals(IndexStatusP.StatusCode.FAILED, entry.stagedIndex().get().status().statusCode());
+    assertEquals(
+        existingRow.stagedIndex().get().definition(), entry.stagedIndex().get().definition());
+    assertEquals(
+        existingRow.stagedIndex().get().userDefinition(),
+        entry.stagedIndex().get().userDefinition());
+  }
+
+  @Test
+  public void run_quarantinedLiveAndStagedIndex_rewritesBothSlots() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition mainDef = createSearchIndexDefinition(indexId, "main-index");
+    SearchIndexDefinition stagedDef = createSearchIndexDefinition(indexId, "staged-index");
+    // Quarantined in both journal states at once.
+    IndexStatsEntry existingRow =
+        new IndexStatsEntry(
+            new IndexStatsEntry.IndexStatsKey(this.serverInfo.id(), indexId),
+            IndexDefinition.Type.SEARCH,
+            Optional.of(detailedIndexStats(mainDef, IndexStatus.StatusCode.STEADY)),
+            Optional.of(detailedIndexStats(stagedDef, IndexStatus.StatusCode.INITIAL_SYNC)));
+
+    when(this.indexStats.list(any())).thenReturn(List.of(existingRow));
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getQuarantinedIndexInfos())
+        .thenReturn(
+            new QuarantinedIndexInfos(
+                List.of(quarantinedIndex(mainDef)), List.of(quarantinedIndex(stagedDef))));
+
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry>> entriesCaptor = ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats).upsertAll(entriesCaptor.capture());
+    IndexStatsEntry entry = entriesCaptor.getValue().stream().findFirst().orElseThrow();
+    // Live quarantine lands in main, staged in staged, each preserving its own definition.
+    assertTrue(entry.mainIndex().isPresent());
+    assertEquals(IndexStatusP.StatusCode.FAILED, entry.mainIndex().get().status().statusCode());
+    assertEquals(
+        Optional.of(expectedQuarantineMessage()), entry.mainIndex().get().status().message());
+    assertEquals(mainDef.toBson(), entry.mainIndex().get().definition());
+    assertTrue(entry.stagedIndex().isPresent());
+    assertEquals(IndexStatusP.StatusCode.FAILED, entry.stagedIndex().get().status().statusCode());
+    assertEquals(
+        Optional.of(expectedQuarantineMessage()), entry.stagedIndex().get().status().message());
+    assertEquals(stagedDef.toBson(), entry.stagedIndex().get().definition());
+  }
+
+  @Test
+  public void run_quarantinedLiveIndexPromotedFromStaged_keepsPromotedDefinition()
+      throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition phasedOut = createSearchIndexDefinition(indexId, "old-live", 1L);
+    SearchIndexDefinition promoted = createSearchIndexDefinition(indexId, "promoted-live", 2L);
+    // Before the promotion: the promoted generation is still in the staged slot.
+    IndexStatsEntry existingRow =
+        new IndexStatsEntry(
+            new IndexStatsEntry.IndexStatsKey(this.serverInfo.id(), indexId),
+            IndexDefinition.Type.SEARCH,
+            Optional.of(detailedIndexStats(phasedOut, IndexStatus.StatusCode.STEADY)),
+            Optional.of(detailedIndexStats(promoted, IndexStatus.StatusCode.STEADY)));
+
+    when(this.indexStats.list(any())).thenReturn(List.of(existingRow));
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getQuarantinedIndexInfos())
+        .thenReturn(new QuarantinedIndexInfos(List.of(quarantinedIndex(promoted)), List.of()));
+
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry>> entriesCaptor = ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats).upsertAll(entriesCaptor.capture());
+    IndexStatsEntry entry = entriesCaptor.getValue().stream().findFirst().orElseThrow();
+    assertTrue(entry.mainIndex().isPresent());
+    assertEquals(IndexStatusP.StatusCode.FAILED, entry.mainIndex().get().status().statusCode());
+    // The promoted generation's definition is kept, not the phased-out live one.
+    assertEquals(promoted.toBson(), entry.mainIndex().get().definition());
+  }
+
+  @Test
+  public void run_quarantinedLiveIndex_noStoredVersionMatch_deletesRow() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition stored = createSearchIndexDefinition(indexId, "stored", 1L);
+    SearchIndexDefinition quarantined = createSearchIndexDefinition(indexId, "quarantined", 5L);
+    IndexStatsEntry existingRow =
+        new IndexStatsEntry(
+            new IndexStatsEntry.IndexStatsKey(this.serverInfo.id(), indexId),
+            IndexDefinition.Type.SEARCH,
+            Optional.of(detailedIndexStats(stored, IndexStatus.StatusCode.STEADY)),
+            Optional.empty());
+
+    when(this.indexStats.list(any())).thenReturn(List.of(existingRow));
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getQuarantinedIndexInfos())
+        .thenReturn(new QuarantinedIndexInfos(List.of(quarantinedIndex(quarantined)), List.of()));
+
+    this.heartbeater.run();
+
+    verify(this.indexStats).upsertAll(Collections.emptySet());
+    verify(this.indexStats).deleteAll(Set.of(existingRow.key()));
+  }
+
+  @Test
+  public void run_quarantinedLiveIndexTakesStaged_dropsStagedSlot() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition phasedOut = createSearchIndexDefinition(indexId, "phased-out", 1L);
+    SearchIndexDefinition promoted = createSearchIndexDefinition(indexId, "promoted", 2L);
+    IndexStatsEntry existingRow =
+        new IndexStatsEntry(
+            new IndexStatsEntry.IndexStatsKey(this.serverInfo.id(), indexId),
+            IndexDefinition.Type.SEARCH,
+            Optional.of(detailedIndexStats(phasedOut, IndexStatus.StatusCode.STEADY)),
+            Optional.of(detailedIndexStats(promoted, IndexStatus.StatusCode.STEADY)));
+
+    when(this.indexStats.list(any())).thenReturn(List.of(existingRow));
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(Collections.emptyList());
+    // Both journal states quarantine with the promoted generation's version.
+    when(this.indexInfoProvider.getQuarantinedIndexInfos())
+        .thenReturn(
+            new QuarantinedIndexInfos(
+                List.of(quarantinedIndex(promoted)), List.of(quarantinedIndex(promoted))));
+
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry>> entriesCaptor = ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats).upsertAll(entriesCaptor.capture());
+    IndexStatsEntry entry = entriesCaptor.getValue().stream().findFirst().orElseThrow();
+    // The live generation claimed the stored staged slot, so the staged generation is left out.
+    assertTrue(entry.mainIndex().isPresent());
+    assertEquals(promoted.toBson(), entry.mainIndex().get().definition());
+    assertFalse(entry.stagedIndex().isPresent());
+  }
+
+  private static final String PARSE_ERROR = "unrecognized field \"incompatibleField\"";
+
+  private static final String LATEST_PARSE_ERROR = "unrecognized field \"latestField\"";
+
+  /**
+   * The unparseable latest index has no row and nothing stored: the synthesized FAILED status
+   * becomes the main index, matching what Atlas reports for an invalid index it serves nothing of.
+   */
+  @Test
+  public void run_unparseableLatestIndex_noMain_synthesizesFailedMain() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition searchDef = createSearchIndexDefinition(indexId);
+
+    when(this.indexStats.list(any())).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getIncompatibleLatestIndexInfos())
+        .thenReturn(
+            new IncompatibleLatestIndexInfos(
+                List.of(incompatibleLatestIndex(searchDef, LATEST_PARSE_ERROR))));
+
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry>> entriesCaptor = ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats).upsertAll(entriesCaptor.capture());
+    Set<IndexStatsEntry> upserted = entriesCaptor.getValue();
+    assertEquals(1, upserted.size());
+    IndexStatsEntry entry = upserted.stream().findFirst().orElseThrow();
+    assertEquals(this.serverInfo.id(), entry.key().serverId());
+    assertEquals(indexId, entry.key().indexId());
+    assertEquals(IndexDefinition.Type.SEARCH, entry.type());
+    assertTrue(entry.mainIndex().isPresent());
+    assertEquals(IndexStatusP.StatusCode.FAILED, entry.mainIndex().get().status().statusCode());
+    assertEquals(
+        Optional.of(expectedLatestMessage(false)), entry.mainIndex().get().status().message());
+    assertEquals(searchDef.toBson(), entry.mainIndex().get().definition());
+    assertEquals(
+        Optional.of(UserIndexDefinitionMapper.toExternal(searchDef).toBson()),
+        entry.mainIndex().get().userDefinition());
+    assertFalse(entry.stagedIndex().isPresent());
+  }
+
+  /**
+   * A main index being served pushes the synthesized status into the staged slot, with the tail.
+   */
+  @Test
+  public void run_unparseableLatestIndex_mainExists_synthesizesFailedStaged() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition searchDef = createSearchIndexDefinition(indexId);
+    IndexInformation indexInfo =
+        createSearchIndexInformation(searchDef, new IndexStatus(IndexStatus.StatusCode.STEADY));
+
+    when(this.indexStats.list(any())).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(List.of(indexInfo));
+    when(this.indexInfoProvider.getIncompatibleLatestIndexInfos())
+        .thenReturn(
+            new IncompatibleLatestIndexInfos(
+                List.of(incompatibleLatestIndex(searchDef, LATEST_PARSE_ERROR))));
+
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry>> entriesCaptor = ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats).upsertAll(entriesCaptor.capture());
+    IndexStatsEntry entry = entriesCaptor.getValue().stream().findFirst().orElseThrow();
+    assertTrue(entry.mainIndex().isPresent());
+    assertEquals(IndexStatusP.StatusCode.STEADY, entry.mainIndex().get().status().statusCode());
+    assertTrue(entry.stagedIndex().isPresent());
+    assertEquals(IndexStatusP.StatusCode.FAILED, entry.stagedIndex().get().status().statusCode());
+    assertEquals(
+        Optional.of(expectedLatestMessage(true)), entry.stagedIndex().get().status().message());
+    assertEquals(searchDef.toBson(), entry.stagedIndex().get().definition());
+  }
+
+  /** A staged-only row has nothing being served: the synthesized status becomes the main index. */
+  @Test
+  public void run_unparseableLatestIndex_stagedOnlyRow_synthesizedBecomesMain() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition searchDef = createSearchIndexDefinition(indexId);
+    IndexStatsEntry existingRow =
+        new IndexStatsEntry(
+            new IndexStatsEntry.IndexStatsKey(this.serverInfo.id(), indexId),
+            IndexDefinition.Type.SEARCH,
+            Optional.empty(),
+            Optional.of(detailedIndexStats(searchDef, IndexStatus.StatusCode.INITIAL_SYNC)));
+
+    when(this.indexStats.list(any())).thenReturn(List.of(existingRow));
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getIncompatibleLatestIndexInfos())
+        .thenReturn(
+            new IncompatibleLatestIndexInfos(
+                List.of(incompatibleLatestIndex(searchDef, LATEST_PARSE_ERROR))));
+
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry>> entriesCaptor = ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats).upsertAll(entriesCaptor.capture());
+    IndexStatsEntry entry = entriesCaptor.getValue().stream().findFirst().orElseThrow();
+    assertTrue(entry.mainIndex().isPresent());
+    assertEquals(IndexStatusP.StatusCode.FAILED, entry.mainIndex().get().status().statusCode());
+    assertEquals(
+        Optional.of(expectedLatestMessage(false)), entry.mainIndex().get().status().message());
+    assertFalse(entry.stagedIndex().isPresent());
+  }
+
+  /** Quarantine merges first; the latest substitution then operates on the merged row. */
+  @Test
+  public void run_quarantinedAndUnparseableLatest_substitutesOntoTheMergedRow() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition searchDef = createSearchIndexDefinition(indexId);
+    IndexInformation indexInfo =
+        createSearchIndexInformation(searchDef, new IndexStatus(IndexStatus.StatusCode.STEADY));
+    IndexStatsEntry existingRow =
+        IndexStatsEntryMapper.fromIndexInformation(indexInfo, this.serverInfo.id());
+
+    when(this.indexStats.list(any())).thenReturn(List.of(existingRow));
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getQuarantinedIndexInfos())
+        .thenReturn(new QuarantinedIndexInfos(List.of(quarantinedIndex(searchDef)), List.of()));
+    when(this.indexInfoProvider.getIncompatibleLatestIndexInfos())
+        .thenReturn(
+            new IncompatibleLatestIndexInfos(
+                List.of(incompatibleLatestIndex(searchDef, LATEST_PARSE_ERROR))));
+
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry>> entriesCaptor = ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats).upsertAll(entriesCaptor.capture());
+    IndexStatsEntry entry = entriesCaptor.getValue().stream().findFirst().orElseThrow();
+    // Main is the quarantined rewrite; staged is the synthesized latest-index status.
+    assertTrue(entry.mainIndex().isPresent());
+    assertEquals(IndexStatusP.StatusCode.FAILED, entry.mainIndex().get().status().statusCode());
+    assertEquals(
+        Optional.of(expectedQuarantineMessage()), entry.mainIndex().get().status().message());
+    assertTrue(entry.stagedIndex().isPresent());
+    assertEquals(IndexStatusP.StatusCode.FAILED, entry.stagedIndex().get().status().statusCode());
+    // The quarantined main is not a "last valid index", so the staged message carries no tail.
+    assertEquals(
+        Optional.of(expectedLatestMessage(false)), entry.stagedIndex().get().status().message());
+  }
+
+  /**
+   * A server whose main index is DOES_NOT_EXIST does not host the collection: it reports no
+   * synthesized status, leaving the FAILED to the hosting server.
+   */
+  @Test
+  public void run_unparseableLatestIndex_mainDoesNotExist_rowLeftAlone() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition searchDef = createSearchIndexDefinition(indexId);
+    IndexInformation indexInfo =
+        createSearchIndexInformation(
+            searchDef, new IndexStatus(IndexStatus.StatusCode.DOES_NOT_EXIST));
+
+    when(this.indexStats.list(any())).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(List.of(indexInfo));
+    when(this.indexInfoProvider.getIncompatibleLatestIndexInfos())
+        .thenReturn(
+            new IncompatibleLatestIndexInfos(
+                List.of(incompatibleLatestIndex(searchDef, LATEST_PARSE_ERROR))));
+
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry>> entriesCaptor = ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats).upsertAll(entriesCaptor.capture());
+    IndexStatsEntry entry = entriesCaptor.getValue().stream().findFirst().orElseThrow();
+    assertTrue(entry.mainIndex().isPresent());
+    assertEquals(
+        IndexStatusP.StatusCode.DOES_NOT_EXIST, entry.mainIndex().get().status().statusCode());
+    assertFalse(entry.stagedIndex().isPresent());
+  }
+
+  /**
+   * A synthesized FAILED staged slot must not block dropped-collection cleanup: once the collection
+   * is dropped and the main reports DOES_NOT_EXIST, the synthetic slot is dropped with the next
+   * tick, leaving both slots absent or DOES_NOT_EXIST.
+   */
+  @Test
+  public void run_unparseableLatestIndex_collectionDropped_syntheticSlotDropped() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition searchDef = createSearchIndexDefinition(indexId);
+
+    // The index is live when the definition becomes unparseable: the synthesized FAILED staged
+    // slot is written.
+    IndexInformation steadyInfo =
+        createSearchIndexInformation(searchDef, new IndexStatus(IndexStatus.StatusCode.STEADY));
+    when(this.indexStats.list(any())).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(List.of(steadyInfo));
+    when(this.indexInfoProvider.getIncompatibleLatestIndexInfos())
+        .thenReturn(
+            new IncompatibleLatestIndexInfos(
+                List.of(incompatibleLatestIndex(searchDef, LATEST_PARSE_ERROR))));
+    this.heartbeater.run();
+
+    // The collection is dropped: the main reports DOES_NOT_EXIST and the synthetic slot goes.
+    IndexInformation droppedInfo =
+        createSearchIndexInformation(
+            searchDef, new IndexStatus(IndexStatus.StatusCode.DOES_NOT_EXIST));
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(List.of(droppedInfo));
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry>> entriesCaptor = ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats, times(2)).upsertAll(entriesCaptor.capture());
+    List<IndexStatsEntry> secondTick = List.copyOf(entriesCaptor.getAllValues().get(1));
+    assertEquals(1, secondTick.size());
+    IndexStatsEntry entry = secondTick.get(0);
+    assertTrue(entry.mainIndex().isPresent());
+    assertEquals(
+        IndexStatusP.StatusCode.DOES_NOT_EXIST, entry.mainIndex().get().status().statusCode());
+    assertFalse(entry.stagedIndex().isPresent());
+  }
+
+  /** The synthesized row is a normal row value: when the entry disappears, it is deleted. */
+  @Test
+  public void run_unparseableLatestIndexCleared_deletesRow() throws Exception {
+    ObjectId indexId = new ObjectId();
+    SearchIndexDefinition searchDef = createSearchIndexDefinition(indexId);
+
+    when(this.indexStats.list(any())).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getIndexInfos()).thenReturn(Collections.emptyList());
+    when(this.indexInfoProvider.getIncompatibleLatestIndexInfos())
+        .thenReturn(
+            new IncompatibleLatestIndexInfos(
+                List.of(incompatibleLatestIndex(searchDef, LATEST_PARSE_ERROR))));
+
+    this.heartbeater.run();
+
+    // The definition became parseable again, or the index was dropped.
+    when(this.indexInfoProvider.getIncompatibleLatestIndexInfos())
+        .thenReturn(IncompatibleLatestIndexInfos.EMPTY);
+    this.heartbeater.run();
+
+    ArgumentCaptor<Set<IndexStatsEntry.IndexStatsKey>> keysCaptor =
+        ArgumentCaptor.forClass(Set.class);
+    verify(this.indexStats, times(2)).deleteAll(keysCaptor.capture());
+    Set<IndexStatsEntry.IndexStatsKey> secondTickDeletes = keysCaptor.getAllValues().get(1);
+    assertEquals(1, secondTickDeletes.size());
+    assertEquals(indexId, secondTickDeletes.stream().findFirst().orElseThrow().indexId());
+  }
+
+  private QuarantinedIndex quarantinedIndex(SearchIndexDefinition definition) {
+    return new QuarantinedIndex(
+        new JournalEntryIdentity(
+            definition.getIndexId(),
+            definition.getDatabase(),
+            definition.getCollectionUuid(),
+            definition.getName(),
+            Generation.FIRST,
+            definition.getDefinitionVersion()),
+        IndexDefinitionGeneration.Type.SEARCH,
+        PARSE_ERROR,
+        definition.toBson());
+  }
+
+  private IncompatibleLatestIndex incompatibleLatestIndex(
+      SearchIndexDefinition definition, String parseError) {
+    return new IncompatibleLatestIndex(
+        definition.getIndexId(),
+        IndexDefinition.Type.SEARCH,
+        definition.toBson(),
+        Optional.of(UserIndexDefinitionMapper.toExternal(definition).toBson()),
+        parseError);
+  }
+
+  private static String expectedLatestMessage(boolean servingMain) {
+    String message = IndexStatus.INVALID_DEFINITION_MESSAGE_PREFIX + LATEST_PARSE_ERROR;
+    return servingMain ? message + ". You are still using your last valid index." : message;
+  }
+
+  private static String expectedQuarantineMessage() {
+    return "INIT_PARSE_FAILURE: This index configuration cannot be understood by the current mongot"
+        + " version. To resolve either revert back to the previous version or update the index in"
+        + " the current version. Specific failure: "
+        + PARSE_ERROR;
+  }
+
+  private IndexStatsEntry.DetailedIndexStats detailedIndexStats(
+      SearchIndexDefinition definition, IndexStatus.StatusCode statusCode) {
+    return new IndexStatsEntry.DetailedIndexStats(
+        IndexStatusMapper.toPersisted(new IndexStatus(statusCode)),
+        definition.toBson(),
+        Optional.of(UserIndexDefinitionMapper.toExternal(definition).toBson()),
+        Optional.empty());
+  }
+
   private SearchIndexDefinition createSearchIndexDefinition(ObjectId indexId) {
+    return createSearchIndexDefinition(indexId, "test-search-index");
+  }
+
+  private SearchIndexDefinition createSearchIndexDefinition(ObjectId indexId, String name) {
+    return createSearchIndexDefinition(indexId, name, 0L);
+  }
+
+  private SearchIndexDefinition createSearchIndexDefinition(
+      ObjectId indexId, String name, long definitionVersion) {
     return SearchIndexDefinitionBuilder.builder()
         .indexId(indexId)
-        .name("test-search-index")
+        .name(name)
         .database("test-db")
         .lastObservedCollectionName("test-collection")
         .collectionUuid(UUID.randomUUID())
@@ -740,7 +1320,7 @@ public class CommunityMetadataUpdaterTest {
                 .buildAsList())
         .dynamicMapping()
         .definitionVersionCreatedAt(Instant.now())
-        .definitionVersion(0L)
+        .definitionVersion(definitionVersion)
         .build();
   }
 

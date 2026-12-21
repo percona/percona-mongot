@@ -28,7 +28,11 @@ import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlags;
 import com.xgen.mongot.index.Index;
 import com.xgen.mongot.index.IndexGeneration;
 import com.xgen.mongot.index.IndexUnavailableException;
-import com.xgen.mongot.index.definition.VectorIndexDefinition;
+import com.xgen.mongot.index.definition.DocumentFieldDefinition;
+import com.xgen.mongot.index.definition.IndexDefinition;
+import com.xgen.mongot.index.definition.SearchAutoEmbedFieldDefinition;
+import com.xgen.mongot.index.definition.SearchIndexCapabilities;
+import com.xgen.mongot.index.definition.SearchIndexDefinition;
 import com.xgen.mongot.index.definition.VectorSimilarity;
 import com.xgen.mongot.index.definition.ViewDefinition;
 import com.xgen.mongot.index.definition.quantization.VectorAutoEmbedQuantization;
@@ -47,6 +51,10 @@ import com.xgen.mongot.util.bson.parser.BsonParseContext;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import com.xgen.mongot.util.mongodb.Errors;
 import com.xgen.mongot.util.mongodb.MongoDbServerInfo;
+import com.xgen.testing.mongot.index.definition.DocumentFieldDefinitionBuilder;
+import com.xgen.testing.mongot.index.definition.FieldDefinitionBuilder;
+import com.xgen.testing.mongot.index.definition.SearchIndexDefinitionBuilder;
+import com.xgen.testing.mongot.index.definition.StringFieldDefinitionBuilder;
 import com.xgen.testing.mongot.index.definition.VectorIndexDefinitionBuilder;
 import com.xgen.testing.mongot.index.query.ApproximateVectorQueryCriteriaBuilder;
 import com.xgen.testing.mongot.index.query.VectorQueryBuilder;
@@ -65,6 +73,7 @@ import org.bson.BsonInt64;
 import org.bson.BsonString;
 import org.bson.BsonValue;
 import org.bson.types.ObjectId;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -77,6 +86,8 @@ public class MaterializeVectorSearchCommandTest {
   private static final UUID COLLECTION_UUID = UUID.randomUUID();
   private static final String INDEX_NAME = "plot_index";
   private static final FieldPath PATH = FieldPath.parse("plot");
+  // The auto-embed field's stored key, which is the path a $search vectorSearch operator queries.
+  private static final FieldPath SEARCH_PATH = FieldPath.parse("plot_embedding");
   private static final String VIEW_NAME = "movies_view";
   private static final String QUERY_TEXT = "espionage thriller set in Berlin";
   private static final String MODEL = "voyage-3-large";
@@ -93,6 +104,11 @@ public class MaterializeVectorSearchCommandTest {
 
   /** Metadata with the command's rollout flag set; the only dynamic flag these tests care about. */
   private static SearchCommandsRegister.BootstrapperMetadata metadata(boolean materializeEnabled) {
+    return metadata(materializeEnabled, /* queryTimeoutEnabled= */ false);
+  }
+
+  private static SearchCommandsRegister.BootstrapperMetadata metadata(
+      boolean materializeEnabled, boolean queryTimeoutEnabled) {
     return new SearchCommandsRegister.BootstrapperMetadata(
         "testVersion",
         "localhost",
@@ -109,6 +125,15 @@ public class MaterializeVectorSearchCommandTest {
                         List.of(),
                         List.of(),
                         0,
+                        DynamicFeatureFlagConfig.Scope.MONGOT_CLUSTER),
+                    new DynamicFeatureFlagConfig(
+                        DynamicFeatureFlags.VECTOR_SEARCH_QUERY_TIMEOUT.getName(),
+                        queryTimeoutEnabled
+                            ? DynamicFeatureFlagConfig.Phase.ENABLED
+                            : DynamicFeatureFlagConfig.Phase.DISABLED,
+                        List.of(),
+                        List.of(),
+                        0,
                         DynamicFeatureFlagConfig.Scope.MONGOT_CLUSTER))),
             Optional.empty(),
             Optional.empty(),
@@ -118,6 +143,7 @@ public class MaterializeVectorSearchCommandTest {
   private IndexCatalog indexCatalog;
   private EmbeddingServiceManager embeddingService;
   private MaterializeVectorSearchCommand.Factory factory;
+  private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
 
   @Before
   public void setUp() {
@@ -143,6 +169,13 @@ public class MaterializeVectorSearchCommandTest {
             Suppliers.ofInstance(this.embeddingService),
             BOOTSTRAPPER_METADATA,
             metricsFactory());
+  }
+
+  @After
+  public void tearDown() {
+    // The model catalog is JVM-global; without a reset, registrations leak into other test
+    // classes and make allowed-model assertions order-dependent.
+    EmbeddingModelCatalog.clear();
   }
 
   @Test
@@ -454,6 +487,9 @@ public class MaterializeVectorSearchCommandTest {
     BsonDocument response = run(textQuery(), Optional.empty(), Optional.empty());
 
     assertThat(response.getString("model").getValue()).isEqualTo(MODEL);
+    // The operator-facing ambiguity signal: two live generations matched the one collection name.
+    assertThat(ambiguousCollectionNameCount()).isEqualTo(1.0);
+    assertThat(outcomeCount("success")).isEqualTo(1.0);
   }
 
   @Test
@@ -594,6 +630,7 @@ public class MaterializeVectorSearchCommandTest {
     assertThat(response.getInt32("code").getValue()).isEqualTo(Errors.COMMAND_NOT_FOUND.code);
     assertThat(response.getString("errmsg").getValue())
         .isEqualTo("no command registered for materializeVectorSearch");
+    assertThat(outcomeCount("disabled")).isEqualTo(1.0);
   }
 
   @Test
@@ -606,6 +643,86 @@ public class MaterializeVectorSearchCommandTest {
 
     verifyEmbedCalls(1);
     assertThat(response.getInt32("ok").getValue()).isEqualTo(1);
+  }
+
+  @Test
+  public void expiredDeadline_whileQueryTimeoutFlagIsOn_isMaxTimeExpiredWithoutEmbedding()
+      throws Exception {
+    catalogHolds(autoEmbedGeneration(COLLECTION_UUID, MODEL, /* queryable= */ true));
+    MaterializeVectorSearchCommand.Factory withQueryTimeout =
+        new MaterializeVectorSearchCommand.Factory(
+            this.indexCatalog,
+            Suppliers.ofInstance(this.embeddingService),
+            metadata(/* materializeEnabled= */ true, /* queryTimeoutEnabled= */ true),
+            metricsFactory());
+
+    BsonDocument response =
+        withQueryTimeout
+            .create(
+                MaterializeVectorSearchCommandDefinition.create(
+                    textQuery(), DATABASE_NAME, COLLECTION_NAME, Optional.empty(), Optional.of(1L)))
+            .run();
+
+    // The router would discard a vector its own deadline has passed, so the embedding is skipped
+    // rather than paid for.
+    verifyEmbedCalls(0);
+    assertThat(response.getInt32("code").getValue()).isEqualTo(Errors.MAX_TIME_MS_EXPIRED.code);
+    assertThat(response.getString("errmsg").getValue())
+        .isEqualTo("operation exceeded time limit before embedding");
+    assertThat(outcomeCount("deadlineExpired")).isEqualTo(1.0);
+  }
+
+  @Test
+  public void unexpiredDeadline_whileQueryTimeoutFlagIsOn_stillEmbeds() throws Exception {
+    catalogHolds(autoEmbedGeneration(COLLECTION_UUID, MODEL, /* queryable= */ true));
+    MaterializeVectorSearchCommand.Factory withQueryTimeout =
+        new MaterializeVectorSearchCommand.Factory(
+            this.indexCatalog,
+            Suppliers.ofInstance(this.embeddingService),
+            metadata(/* materializeEnabled= */ true, /* queryTimeoutEnabled= */ true),
+            metricsFactory());
+
+    BsonDocument response =
+        withQueryTimeout
+            .create(
+                MaterializeVectorSearchCommandDefinition.create(
+                    textQuery(),
+                    DATABASE_NAME,
+                    COLLECTION_NAME,
+                    Optional.empty(),
+                    Optional.of(System.currentTimeMillis() + 60_000L)))
+            .run();
+
+    verifyEmbedCalls(1);
+    assertThat(response.getInt32("ok").getValue()).isEqualTo(1);
+    assertThat(outcomeCount("success")).isEqualTo(1.0);
+  }
+
+  @Test
+  public void factory_malformedQueryDocument_isUserErrorWithoutEmbedding() throws Exception {
+    catalogHolds(autoEmbedGeneration(COLLECTION_UUID, MODEL, /* queryable= */ true));
+    BsonDocument wireCommand =
+        new BsonDocument()
+            .append(MaterializeVectorSearchCommandDefinition.NAME, new BsonString(COLLECTION_NAME))
+            .append("$db", new BsonString(DATABASE_NAME))
+            .append("index", new BsonString(INDEX_NAME))
+            .append("path", new BsonString(PATH.toString()))
+            .append("query", new BsonDocument("text", new BsonString(QUERY_TEXT)))
+            // numCandidates must be an int; a string cannot be deserialized.
+            .append("numCandidates", new BsonString("not an int"))
+            .append("limit", new BsonInt32(LIMIT));
+
+    BsonDocument response = this.factory.create(wireCommand).run();
+
+    // The parse failure is captured at deserialization and surfaces as a user error, exactly the
+    // shape the router sees when it forwards a malformed user stage.
+    verifyEmbedCalls(0);
+    assertThat(response.getInt32("ok").getValue()).isEqualTo(0);
+    // The message names the malformed field, proving the error came from numCandidates and not
+    // some other parse failure.
+    assertThat(response.getString("errmsg").getValue()).contains("numCandidates");
+    assertThat(response.containsKey("errorLabels")).isFalse();
+    assertThat(outcomeCount("invalidQuery")).isEqualTo(1.0);
   }
 
   @Test
@@ -658,6 +775,132 @@ public class MaterializeVectorSearchCommandTest {
     assertThat(command.dependOnCursors()).isFalse();
   }
 
+  // ---- $search vectorSearch operator (search auto-embed indexes) ----
+  // The router extracts the operator body and sends this same wire command for it; the index it
+  // resolves to is a search index whose auto-embed field carries the model in its mappings.
+
+  @Test
+  public void textQueryAgainstSearchAutoEmbedIndex_embedsOnceAndReportsModel() throws Exception {
+    catalogHolds(
+        generation(searchAutoEmbedDefinition(COLLECTION_UUID, MODEL), /* queryable= */ true));
+
+    BsonDocument response = run(textQueryAtPath(SEARCH_PATH), Optional.empty(), Optional.empty());
+
+    verifyEmbedCalls(1);
+    assertThat(response.getInt32("ok").getValue()).isEqualTo(1);
+    assertThat(response.getString("model").getValue()).isEqualTo(MODEL);
+    BsonDocument command = response.getDocument("command");
+    assertThat(command.containsKey("queryVector")).isTrue();
+    assertThat(command.containsKey("query")).isFalse();
+  }
+
+  @Test
+  public void searchIndexPathNotAutoEmbed_isUserError() throws Exception {
+    // "title" is a plain string field in the search index: the per-shard $search path fails this
+    // query the same way.
+    catalogHolds(
+        generation(searchAutoEmbedDefinition(COLLECTION_UUID, MODEL), /* queryable= */ true));
+
+    BsonDocument response =
+        run(textQueryAtPath(FieldPath.parse("title")), Optional.empty(), Optional.empty());
+
+    verifyEmbedCalls(0);
+    assertThat(response.getInt32("ok").getValue()).isEqualTo(0);
+    assertThat(response.getString("errmsg").getValue())
+        .contains("No auto-embedding model configured for field path");
+    assertThat(response.containsKey("errorLabels")).isFalse();
+  }
+
+  @Test
+  public void searchIndexWithoutAutoEmbedField_textQueryIsUserError() throws Exception {
+    // A plain search index has no auto-embedding backing, so a text query is invalid the same way
+    // a BYOV vector index rejects it (the CLOUDP-470064 message).
+    catalogHolds(generation(plainSearchDefinition(COLLECTION_UUID), /* queryable= */ true));
+
+    BsonDocument response = run(textQueryAtPath(SEARCH_PATH), Optional.empty(), Optional.empty());
+
+    verifyEmbedCalls(0);
+    assertThat(response.getInt32("ok").getValue()).isEqualTo(0);
+    assertThat(response.getString("errmsg").getValue())
+        .contains("is not an auto-embed field; 'query' cannot be used as the vector input");
+  }
+
+  @Test
+  public void compatibleQueryModelOnSearchIndex_embedsWithTheQueryModelAndReportsIt()
+      throws Exception {
+    catalogHolds(
+        generation(
+            searchAutoEmbedDefinition(COLLECTION_UUID, FAMILY_INDEX_MODEL), /* queryable= */ true));
+
+    BsonDocument response =
+        run(
+            textQueryAtPathWithModel(SEARCH_PATH, FAMILY_QUERY_MODEL),
+            Optional.empty(),
+            Optional.empty());
+
+    ArgumentCaptor<EmbeddingModelConfig> modelUsed =
+        ArgumentCaptor.forClass(EmbeddingModelConfig.class);
+    verify(this.embeddingService)
+        .embed(
+            Mockito.anyList(),
+            modelUsed.capture(),
+            any(EmbeddingServiceConfig.ServiceTier.class),
+            any(EmbeddingRequestContext.class));
+    assertThat(modelUsed.getValue().name()).isEqualTo(FAMILY_QUERY_MODEL);
+    assertThat(response.getString("model").getValue()).isEqualTo(FAMILY_QUERY_MODEL);
+  }
+
+  @Test
+  public void searchIndexDerivedDefinition_resolvesRawAutoEmbeddingDefinitionFromCatalog()
+      throws Exception {
+    // The name scan can land on the materialized-view-derived generation (a plain search
+    // definition); the raw auto-embedding definition carrying the model comes from the catalog,
+    // same as the per-shard search path.
+    IndexGeneration derived =
+        generation(plainSearchDefinition(COLLECTION_UUID), /* queryable= */ true);
+    IndexGeneration raw =
+        generation(searchAutoEmbedDefinition(COLLECTION_UUID, MODEL), /* queryable= */ true);
+    when(this.indexCatalog.getIndexes()).thenReturn(List.of(derived));
+    when(this.indexCatalog.getIndex(DATABASE_NAME, COLLECTION_UUID, Optional.empty(), INDEX_NAME))
+        .thenReturn(Optional.of(raw));
+
+    BsonDocument response = run(textQueryAtPath(SEARCH_PATH), Optional.empty(), Optional.empty());
+
+    verifyEmbedCalls(1);
+    assertThat(response.getString("model").getValue()).isEqualTo(MODEL);
+  }
+
+  @Test
+  public void searchIndexWithView_requestNamesView_matches() throws Exception {
+    catalogHolds(
+        generation(
+            SearchIndexDefinitionBuilder.from(searchAutoEmbedDefinition(COLLECTION_UUID, MODEL))
+                .view(ViewDefinition.existing(VIEW_NAME, List.of()))
+                .build(),
+            /* queryable= */ true));
+
+    BsonDocument response =
+        run(textQueryAtPath(SEARCH_PATH), Optional.of(VIEW_NAME), Optional.empty());
+
+    verifyEmbedCalls(1);
+    assertThat(response.getInt32("ok").getValue()).isEqualTo(1);
+    assertThat(response.getDocument("command").getString("viewName").getValue())
+        .isEqualTo(VIEW_NAME);
+  }
+
+  @Test
+  public void queryVectorAgainstSearchAutoEmbedIndex_doesNotEmbed() throws Exception {
+    catalogHolds(
+        generation(searchAutoEmbedDefinition(COLLECTION_UUID, MODEL), /* queryable= */ true));
+
+    BsonDocument response = run(vectorQueryAtPath(SEARCH_PATH), Optional.empty(), Optional.empty());
+
+    verifyEmbedCalls(0);
+    assertThat(response.getInt32("ok").getValue()).isEqualTo(1);
+    assertThat(response.getDocument("command").containsKey("queryVector")).isTrue();
+    assertThat(response.containsKey("model")).isFalse();
+  }
+
   // ---- helpers ----
 
   private BsonDocument run(
@@ -682,6 +925,22 @@ public class MaterializeVectorSearchCommandTest {
             any(EmbeddingRequestContext.class));
   }
 
+  /** The count of {@code materializeVectorSearchCommands} meters that ended in the given result. */
+  private double outcomeCount(String result) {
+    return this.meterRegistry
+        .get("mockNamespace.materializeVectorSearchCommands")
+        .tag("result", result)
+        .counter()
+        .count();
+  }
+
+  private double ambiguousCollectionNameCount() {
+    return this.meterRegistry
+        .get("mockNamespace.materializeVectorSearchAmbiguousCollectionName")
+        .counter()
+        .count();
+  }
+
   private static VectorSearchQuery textQuery() {
     return VectorQueryBuilder.builder()
         .index(INDEX_NAME)
@@ -692,6 +951,97 @@ public class MaterializeVectorSearchCommandTest {
                 .query(new VectorSearchQueryInput.Text(QUERY_TEXT))
                 .path(PATH)
                 .build())
+        .build();
+  }
+
+  private static VectorSearchQuery textQueryAtPath(FieldPath path) {
+    return VectorQueryBuilder.builder()
+        .index(INDEX_NAME)
+        .criteria(
+            ApproximateVectorQueryCriteriaBuilder.builder()
+                .limit(LIMIT)
+                .numCandidates(NUM_CANDIDATES)
+                .query(new VectorSearchQueryInput.Text(QUERY_TEXT))
+                .path(path)
+                .build())
+        .build();
+  }
+
+  private static VectorSearchQuery textQueryAtPathWithModel(FieldPath path, String model) {
+    return VectorQueryBuilder.builder()
+        .index(INDEX_NAME)
+        .criteria(
+            ApproximateVectorQueryCriteriaBuilder.builder()
+                .limit(LIMIT)
+                .numCandidates(NUM_CANDIDATES)
+                .query(new VectorSearchQueryInput.Text(QUERY_TEXT, Optional.of(model)))
+                .path(path)
+                .build())
+        .build();
+  }
+
+  private static VectorSearchQuery vectorQueryAtPath(FieldPath path) {
+    return VectorQueryBuilder.builder()
+        .index(INDEX_NAME)
+        .criteria(
+            ApproximateVectorQueryCriteriaBuilder.builder()
+                .limit(LIMIT)
+                .numCandidates(NUM_CANDIDATES)
+                .queryVector(QUERY_VECTOR)
+                .path(path)
+                .build())
+        .build();
+  }
+
+  /** A plain search index: string field only, no auto-embed backing. */
+  private static SearchIndexDefinition plainSearchDefinition(UUID collectionUuid) {
+    return SearchIndexDefinitionBuilder.builder()
+        .indexId(new ObjectId())
+        .name(INDEX_NAME)
+        .database(DATABASE_NAME)
+        .lastObservedCollectionName(COLLECTION_NAME)
+        .collectionUuid(collectionUuid)
+        .mappings(
+            DocumentFieldDefinitionBuilder.builder()
+                .dynamic(false)
+                .field(
+                    "title",
+                    FieldDefinitionBuilder.builder()
+                        .string(StringFieldDefinitionBuilder.builder().build())
+                        .build())
+                .build())
+        .indexFeatureVersion(SearchIndexCapabilities.CURRENT_FEATURE_VERSION)
+        .build();
+  }
+
+  /**
+   * A search index whose mappings hold an auto-embed field stored at {@code SEARCH_PATH}, embedding
+   * the source at {@code PATH}, plus a plain string field for the not-auto-embed case.
+   */
+  private static SearchIndexDefinition searchAutoEmbedDefinition(
+      UUID collectionUuid, String model) {
+    DocumentFieldDefinition mappings =
+        DocumentFieldDefinitionBuilder.builder()
+            .dynamic(false)
+            .field(
+                "title",
+                FieldDefinitionBuilder.builder()
+                    .string(StringFieldDefinitionBuilder.builder().build())
+                    .build())
+            .field(
+                SEARCH_PATH.toString(),
+                FieldDefinitionBuilder.builder()
+                    .searchAutoEmbed(new SearchAutoEmbedFieldDefinition(model))
+                    .build())
+            .build();
+    return SearchIndexDefinitionBuilder.builder()
+        .indexId(new ObjectId())
+        .name(INDEX_NAME)
+        .database(DATABASE_NAME)
+        .lastObservedCollectionName(COLLECTION_NAME)
+        .collectionUuid(collectionUuid)
+        .mappings(mappings)
+        .indexFeatureVersion(SearchIndexCapabilities.CURRENT_FEATURE_VERSION)
         .build();
   }
 
@@ -783,7 +1133,7 @@ public class MaterializeVectorSearchCommandTest {
     return generation(autoEmbedDefinition(collectionUuid, model).build(), queryable);
   }
 
-  private static IndexGeneration generation(VectorIndexDefinition definition, boolean queryable)
+  private static IndexGeneration generation(IndexDefinition definition, boolean queryable)
       throws IndexUnavailableException {
     Index index = mock(Index.class);
     when(index.getStatus())
@@ -800,7 +1150,7 @@ public class MaterializeVectorSearchCommandTest {
   }
 
   /** A generation whose collection was dropped: still in the catalog, but on its way out. */
-  private static IndexGeneration droppedGeneration(VectorIndexDefinition definition) {
+  private static IndexGeneration droppedGeneration(IndexDefinition definition) {
     Index index = mock(Index.class);
     when(index.getStatus())
         .thenReturn(IndexStatus.doesNotExist(IndexStatus.Reason.COLLECTION_NOT_FOUND));
@@ -814,8 +1164,8 @@ public class MaterializeVectorSearchCommandTest {
     return new ObjectId(epochSeconds, 0);
   }
 
-  private static MetricsFactory metricsFactory() {
-    return new MetricsFactory("mockNamespace", new SimpleMeterRegistry());
+  private MetricsFactory metricsFactory() {
+    return new MetricsFactory("mockNamespace", this.meterRegistry);
   }
 
   private static void registerModel(String model) {
@@ -830,7 +1180,10 @@ public class MaterializeVectorSearchCommandTest {
                     Optional.of(512),
                     Optional.of(EmbeddingServiceConfig.TruncationOption.START),
                     Optional.of(100),
-                    Optional.of(1000)),
+                    Optional.of(1000),
+                    Optional.of("text"),
+                    Optional.of(VectorAutoEmbedQuantization.FLOAT),
+                    Optional.empty()),
                 new EmbeddingServiceConfig.ErrorHandlingConfig(50, 50L, 10L, 0.1),
                 new EmbeddingServiceConfig.VoyageEmbeddingCredentials(
                     "token123", "2024-10-15T22:32:20.925Z"),

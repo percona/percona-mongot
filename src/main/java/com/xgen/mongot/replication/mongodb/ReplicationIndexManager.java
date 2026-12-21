@@ -35,6 +35,7 @@ import com.xgen.mongot.replication.mongodb.common.IndexStateInfo;
 import com.xgen.mongot.replication.mongodb.common.InitialSyncException;
 import com.xgen.mongot.replication.mongodb.common.InitialSyncResumeInfo;
 import com.xgen.mongot.replication.mongodb.common.MongoViewExceptionUtils;
+import com.xgen.mongot.replication.mongodb.common.PauseInitialSyncException;
 import com.xgen.mongot.replication.mongodb.common.PeriodicIndexCommitter;
 import com.xgen.mongot.replication.mongodb.common.QueryRejectedBySettingsExceptionUtils;
 import com.xgen.mongot.replication.mongodb.common.ResumeTokenUtils;
@@ -87,6 +88,12 @@ public class ReplicationIndexManager implements IndexManager {
    */
   static final String FORCE_MERGE_MAX_NUM_SEGMENTS_PROPERTY =
       "mongot.perf.forceMergeMaxNumSegments";
+
+  /**
+   * A rename resyncs the index only if an UPDATE was converted to a DELETE within this window
+   * before it. The lost updates are read just before the rename event, so a short window suffices.
+   */
+  private static final Duration RENAME_RESYNC_LOOKBACK = Duration.ofMinutes(30);
 
   private static final String EMPTY_EXCEPTION_METRIC_FIELD = "None";
   private static final String INDEX_DROPPED_COUNTER_UNKNOWN_TAG = "unknown";
@@ -619,15 +626,14 @@ public class ReplicationIndexManager implements IndexManager {
       return;
     }
 
-    // If the committed resume info is a natural-order scan token but natural-order scan is no
-    // longer supported, the token cannot be honored: resuming from it with an _id-order scan
-    // would leave documents indexed by the aborted scan that were deleted from the source
-    // before the new high-water mark in the index as ghosts (CLOUDP-449347). Drop the token and
-    // restart from scratch. Dropping the token and clearing the index are deliberately coupled
-    // here rather than in InitialSyncQueue, which must not run a slow index clear while holding
-    // the initial-sync queue lock.
-    if (initialSyncResumeInfo.isBufferlessNaturalOrderInitialSyncResumeInfo()
-        && !this.isNaturalOrderScanSupported) {
+    // If the committed resume info is a natural-order scan token, sequential or parallel, but
+    // natural-order scan is no longer supported, the token cannot be honored: resuming from it
+    // with an _id-order scan would leave documents indexed by the aborted scan that were deleted
+    // from the source before the new high-water mark in the index as ghosts (CLOUDP-449347). Drop
+    // the token and restart from scratch. Dropping the token and clearing the index are
+    // deliberately coupled here rather than in InitialSyncQueue, which must not run a slow index
+    // clear while holding the initial-sync queue lock.
+    if (initialSyncResumeInfo.hasNodeLocalResumePosition() && !this.isNaturalOrderScanSupported) {
       this.logger.info(
           "Committed resume info is a natural-order scan token but natural-order scan is no "
               + "longer supported; clearing the index and restarting initial sync from scratch.");
@@ -711,6 +717,15 @@ public class ReplicationIndexManager implements IndexManager {
     // synchronized, it holds the manager's monitor for that whole duration
     // -- e.g. shutdown() will block until the merge finishes.
     maybeForceMergeAfterInitialSync();
+
+    // Refresh the index size before the index becomes queryable, so it doesn't report 0 bytes.
+    // Best-effort: catch everything so a failure here can never block resuming steady state.
+    try {
+      this.index.refreshAndGetIndexSize();
+    } catch (Exception e) {
+      this.logger.warn("Failed to refresh index size after initial sync", e);
+    }
+
     resumeSteadyState(resumeInfo);
     return null;
   }
@@ -929,9 +944,7 @@ public class ReplicationIndexManager implements IndexManager {
                       this.index.getMetricsUpdater(),
                       resumeInfo,
                       this.removeMatchCollectionUuid,
-                      // AE indexes retain the single-reader replication path.
-                      !this.indexGeneration.getDefinition().isAutoEmbeddingIndex()
-                          && !(this.indexGeneration instanceof DerivedLocalIndexGeneration))
+                      isEligibleForParallelChangeStreamReaders())
                   .handleAsync(
                       (ignored, throwable) -> {
                         checkState(
@@ -1074,6 +1087,7 @@ public class ReplicationIndexManager implements IndexManager {
         this.logger.info(
             "Exception requiring resync occurred during steady state replication.",
             steadyStateException);
+        recordSteadyStateResync();
         enqueueInitialSync(IndexStatus.initialSync());
         return;
       }
@@ -1135,7 +1149,7 @@ public class ReplicationIndexManager implements IndexManager {
           exceededIndex(String.valueOf(steadyStateException.getMessage()));
       case DOCS_EXCEEDED -> staleIndex(StaleStatusReason.DOCS_EXCEEDED, Optional.empty());
       case RENAMED -> {
-        this.logger.info("Witnessed rename event. Resuming immediately.");
+        this.logger.info("Witnessed rename event.");
         ChangeStreamResumeInfo renameResumeInfo = steadyStateException.getResumeInfo();
         IndexDefinition indexDefinition = this.index.getDefinition();
         this.logger.info(
@@ -1144,6 +1158,18 @@ public class ReplicationIndexManager implements IndexManager {
             renameResumeInfo.getNamespace().getCollectionName());
         indexDefinition.setLastObservedCollectionName(
             renameResumeInfo.getNamespace().getCollectionName());
+        if (shouldResyncAfterRename()) {
+          this.logger.info(
+              "Updates were converted to deletes within the last {} minutes before the rename, "
+                  + "so documents may be missing from the index. Resyncing the index.",
+              RENAME_RESYNC_LOOKBACK.toMinutes());
+          this.metricsFactory.counter("renameResyncAfterMissingFullDocument").increment();
+          handleSteadyStateNonInvalidatingResync(
+              SteadyStateException.createNonInvalidatingResync(
+                  steadyStateException, "resyncing after rename following missing full documents"));
+          return;
+        }
+        this.logger.info("Resuming immediately.");
         resumeSteadyState(steadyStateException.getResumeInfo());
         return;
       }
@@ -1169,7 +1195,32 @@ public class ReplicationIndexManager implements IndexManager {
         : defaultBackoff;
   }
 
+  private boolean shouldResyncAfterRename() {
+    return this.featureFlags.isEnabled(Feature.RESYNC_ON_RENAME_AFTER_MISSING_FULL_DOCUMENT)
+        && this.index
+            .getMetricsUpdater()
+            .getIndexingMetricsUpdater()
+            .hasRecentUpdateToDeleteConversion(RENAME_RESYNC_LOOKBACK);
+  }
+
+  /** AE indexes retain the single-reader replication path. */
+  private boolean isEligibleForParallelChangeStreamReaders() {
+    return !this.indexGeneration.getDefinition().isAutoEmbeddingIndex()
+        && !(this.indexGeneration instanceof DerivedLocalIndexGeneration);
+  }
+
+  /**
+   * Counts a steady-state resync of an index that replicates with parallel change stream readers.
+   */
+  private void recordSteadyStateResync() {
+    if (this.featureFlags.isEnabled(Feature.PARALLEL_CHANGE_STREAM_READERS)
+        && isEligibleForParallelChangeStreamReaders()) {
+      this.metricsFactory.counter("parallelChangeStreamReadersSteadyStateResyncs").increment();
+    }
+  }
+
   protected void handleSteadyStateNonInvalidatingResync(SteadyStateException steadyStateException) {
+    recordSteadyStateResync();
     this.logger.info(
         "Witnessed exception requiring a new index. "
             + "Committing and marking current index as recovering.",
@@ -1275,11 +1326,16 @@ public class ReplicationIndexManager implements IndexManager {
   }
 
   private synchronized void scheduleResumableResync(Throwable cause, Duration operationBackoff) {
-    this.logger.info(
-        "Transient error while trying to sync {}. Retrying in {} milliseconds",
-        this.indexGeneration.getDefinition(),
-        operationBackoff.toMillis(),
-        cause);
+    if (cause.getCause() instanceof PauseInitialSyncException) {
+      this.logger.info(
+          "Initial sync is paused. Retrying in {} milliseconds", operationBackoff.toMillis());
+    } else {
+      this.logger.info(
+          "Transient error while trying to sync {}. Retrying in {} milliseconds",
+          this.indexGeneration.getDefinition(),
+          operationBackoff.toMillis(),
+          cause);
+    }
 
     this.transitionState(State.INITIAL_SYNC_BACKOFF);
 

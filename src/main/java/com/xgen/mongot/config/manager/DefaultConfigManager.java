@@ -1,6 +1,5 @@
 package com.xgen.mongot.config.manager;
 
-import static com.xgen.mongot.config.manager.IndexActions.deferInitializationUntilReady;
 import static com.xgen.mongot.index.autoembedding.AutoEmbeddingIndexGenerationFactory.isAutoEmbeddingResolutionFailed;
 import static com.xgen.mongot.util.Check.checkArg;
 import static com.xgen.mongot.util.Check.checkState;
@@ -28,7 +27,6 @@ import com.xgen.mongot.index.IndexGeneration;
 import com.xgen.mongot.index.IndexInformation;
 import com.xgen.mongot.index.analyzer.InvalidAnalyzerDefinitionException;
 import com.xgen.mongot.index.analyzer.definition.OverriddenBaseAnalyzerDefinition;
-import com.xgen.mongot.index.autoembedding.AutoEmbeddingIndexGeneration;
 import com.xgen.mongot.index.autoembedding.MaterializedViewIndexFactory;
 import com.xgen.mongot.index.autoembedding.UnresolvedAutoEmbeddingIndex;
 import com.xgen.mongot.index.definition.IndexDefinition;
@@ -56,6 +54,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -92,6 +91,8 @@ public class DefaultConfigManager implements ConfigManager {
   private volatile ImmutableList<IndexInformation> cachedIndexInfo;
 
   private volatile QuarantinedIndexInfos cachedQuarantinedIndexInfos;
+
+  private volatile IncompatibleLatestIndexInfos cachedIncompatibleLatestIndexInfos;
 
   private volatile ImmutableMap<ObjectId, List<IndexGenerationStateMetrics>>
       cachedGroupedIndexGenerationStateMetrics;
@@ -263,16 +264,10 @@ public class DefaultConfigManager implements ConfigManager {
 
     configState.indexCatalog.getIndexes().stream()
         .filter(indexGeneration -> !isAutoEmbeddingResolutionFailed(indexGeneration))
-        .filter(
-            indexGeneration ->
-                !deferInitializationUntilReady(configState.indexFactory, indexGeneration))
         .forEach(indexGeneration -> configState.getLifecycleManager().add(indexGeneration));
 
     configState.staged.getIndexes().stream()
         .filter(indexGeneration -> !isAutoEmbeddingResolutionFailed(indexGeneration))
-        .filter(
-            indexGeneration ->
-                !deferInitializationUntilReady(configState.indexFactory, indexGeneration))
         .forEach(indexGeneration -> configState.getLifecycleManager().add(indexGeneration));
   }
 
@@ -321,10 +316,10 @@ public class DefaultConfigManager implements ConfigManager {
   }
 
   /**
-   * Reads the config journal, crashing under {@link
-   * Crash.CrashCategory#CONFIG_JOURNAL_INITIALIZE_FAILURE} if it cannot be read. Shared by the
-   * community/on-prem and Atlas initialize entry points so a journal this binary cannot read is
-   * categorized the same way on both, rather than one path reporting it as {@code OTHER}.
+   * Shared by the community/on-prem and Atlas initialize entry points. No category is assigned
+   * here: the journal read is categorized in {@link #initializeFromExistingJournal}, and any later
+   * failure (e.g. an {@link IOException} writing the journal on a full disk) is left uncategorized
+   * so Crash infers its cause.
    */
   protected static void initializeFromExistingJournalOrCrash(
       ConfigState configState,
@@ -333,7 +328,6 @@ public class DefaultConfigManager implements ConfigManager {
       MeterRegistry meterRegistry,
       QuarantinePolicy quarantinePolicy) {
     Crash.because("failed to initialize from config journal")
-        .withCrashCategory(Crash.CrashCategory.CONFIG_JOURNAL_INITIALIZE_FAILURE)
         .ifThrows(
             () ->
                 initializeFromExistingJournal(
@@ -351,14 +345,16 @@ public class DefaultConfigManager implements ConfigManager {
       Optional<Set<ObjectId>> desiredIndexIds,
       MeterRegistry meterRegistry,
       QuarantinePolicy quarantinePolicy)
-      throws IOException,
-          BsonParseException,
-          Invariants.InvariantException,
-          InvalidAnalyzerDefinitionException {
+      throws IOException, Invariants.InvariantException, InvalidAnalyzerDefinitionException {
     LOG.info("Initializing");
 
+    // Only the read is categorized: failures after it (e.g. an IOException writing the journal
+    // back out on a full disk) are left to Crash's inference (e.g. DISK_FULL).
     Optional<ConfigJournalV1> optionalConfigJournal =
-        ConfigJournalV1.fromFileIfExists(configJournalPath, quarantinePolicy);
+        Crash.because("failed to read config journal")
+            .withCrashCategory(Crash.CrashCategory.CONFIG_JOURNAL_INITIALIZE_FAILURE)
+            .ifThrowsExceptionOrError(
+                () -> ConfigJournalV1.fromFileIfExists(configJournalPath, quarantinePolicy));
 
     // If no journal had been written before, there's nothing to initialize.
     if (optionalConfigJournal.isEmpty()) {
@@ -378,7 +374,8 @@ public class DefaultConfigManager implements ConfigManager {
       List<SearchIndexDefinition> searchDefinitions,
       List<OverriddenBaseAnalyzerDefinition> analyzerDefinitions,
       Set<UUID> directMongodCollectionSet,
-      Set<ObjectId> unreadableDesiredIds) {
+      Set<ObjectId> unreadableDesiredIds,
+      Map<ObjectId, IncompatibleLatestIndex> unreadableLatestIndexes) {
     ensureOpen("update");
 
     // no dynamic feature flag update is needed since this code path only serves community and
@@ -391,7 +388,8 @@ public class DefaultConfigManager implements ConfigManager {
                     searchDefinitions,
                     analyzerDefinitions,
                     directMongodCollectionSet,
-                    unreadableDesiredIds));
+                    unreadableDesiredIds,
+                    unreadableLatestIndexes));
 
     // Update our cache of index information.
     updateIndexInfos();
@@ -432,13 +430,17 @@ public class DefaultConfigManager implements ConfigManager {
    * @param unreadableDesiredIds ids still desired but whose authoritative definition could not be
    *     used. They are kept out of every destructive diff, and quarantined indexes outside this set
    *     are dropped.
+   * @param unreadableLatestIndexes the unparseable definitions behind a subset of {@code
+   *     unreadableDesiredIds}, registered on {@link ConfigState#incompatibleIndexes} so they can be
+   *     surfaced.
    */
   protected final synchronized void updateCycle(
       List<VectorIndexDefinition> vectorDefinitions,
       List<SearchIndexDefinition> searchDefinitions,
       List<OverriddenBaseAnalyzerDefinition> analyzerDefinitions,
       Set<UUID> directMongodCollectionSet,
-      Set<ObjectId> unreadableDesiredIds)
+      Set<ObjectId> unreadableDesiredIds,
+      Map<ObjectId, IncompatibleLatestIndex> unreadableLatestIndexes)
       throws IOException, InvalidAnalyzerDefinitionException, Invariants.InvariantException {
     List<IndexDefinitionGenerationProducer> producers =
         IndexDefinitionGenerationProducer.createProducers(
@@ -453,6 +455,7 @@ public class DefaultConfigManager implements ConfigManager {
         analyzerDefinitions,
         producers,
         unreadableDesiredIds,
+        unreadableLatestIndexes,
         this.metricsFactory);
 
     if (this.featureFlags.isEnabled(Feature.RETAIN_FAILED_INITIAL_SYNC_DATA_ON_DISK)) {
@@ -467,71 +470,9 @@ public class DefaultConfigManager implements ConfigManager {
     IndexRecoveryStager.stageRecoveryAttempts(
         this.configState, directMongodCollectionSet, this.featureFlags);
 
-    // Backstop: promote indexes whose initialization prerequisites became available.
-    promoteReadyIndexes();
-
     // drops phasing out indexes that are no longer used.
     PhasingOutIndexesDropper.dropUnused(
         this.configState, IndexActions.withReplication(this.configState));
-  }
-
-  /**
-   * Enqueues custom vector engine generations whose initialization prerequisites became available.
-   * Idempotent: generations already tracked by the lifecycle manager are skipped.
-   *
-   * <p>Uses the same generation id key {@link LifecycleManager#add} stores under (the derived id
-   * for auto-embedding generations). Also invoked from {@link #updateCycle} as a backstop.
-   */
-  @Override
-  public synchronized void promoteReadyIndexes() {
-    ensureOpen("promoteReadyIndexes");
-
-    LifecycleManager lifecycleManager = this.configState.getLifecycleManager();
-    IndexFactory indexFactory = this.configState.indexFactory;
-
-    var indexGenerations =
-        CollectionUtils.concat(
-            this.configState.indexCatalog.getIndexes(), this.configState.staged.getIndexes());
-    var readyIndexGenerations =
-        indexGenerations.stream()
-            .filter(indexGeneration -> !isAutoEmbeddingResolutionFailed(indexGeneration))
-            .filter(DefaultConfigManager::isCustomVectorEngine)
-            .filter(
-                indexGeneration ->
-                    indexFactory.isReadyToInitialize(indexGeneration.getDefinitionGeneration()))
-            .filter(
-                indexGeneration ->
-                    !lifecycleManager.contains(lifecycleGenerationId(indexGeneration)))
-            .toList();
-
-    for (IndexGeneration indexGeneration : readyIndexGenerations) {
-      GenerationId generationId = indexGeneration.getGenerationId();
-      LOG.atInfo()
-          .addKeyValue("indexId", generationId.indexId)
-          .addKeyValue("generationId", generationId)
-          .log("Promoting ready custom vector engine index into lifecycle");
-      lifecycleManager.add(indexGeneration);
-    }
-
-    if (!readyIndexGenerations.isEmpty()) {
-      updateIndexInfos();
-    }
-  }
-
-  private static boolean isCustomVectorEngine(IndexGeneration indexGeneration) {
-    return indexGeneration.getDefinition() instanceof VectorIndexDefinition vectorDefinition
-        && vectorDefinition.isCustomVectorEngineIndex();
-  }
-
-  /**
-   * Generation id under which {@link LifecycleManager#add} stores {@code indexGeneration}, matching
-   * {@link com.xgen.mongot.lifecycle.DefaultLifecycleManager#add}.
-   */
-  private static GenerationId lifecycleGenerationId(IndexGeneration indexGeneration) {
-    if (indexGeneration instanceof AutoEmbeddingIndexGeneration autoEmbedding) {
-      return autoEmbedding.getDerivedIndexGeneration().getGenerationId();
-    }
-    return indexGeneration.getGenerationId();
   }
 
   @Override
@@ -595,6 +536,11 @@ public class DefaultConfigManager implements ConfigManager {
   }
 
   @Override
+  public IncompatibleLatestIndexInfos getIncompatibleLatestIndexInfos() {
+    return this.cachedIncompatibleLatestIndexInfos;
+  }
+
+  @Override
   public synchronized ReplicationStatus getReplicationStatus() {
     var lifecycleManager = this.configState.getLifecycleManager();
     return new ReplicationStatus(
@@ -633,6 +579,8 @@ public class DefaultConfigManager implements ConfigManager {
     this.cachedIndexInfo = ImmutableList.copyOf(allIndexInfos.indexInformations());
     this.cachedQuarantinedIndexInfos =
         QuarantinedIndexInfos.from(this.configState.incompatibleIndexes);
+    this.cachedIncompatibleLatestIndexInfos =
+        IncompatibleLatestIndexInfos.from(this.configState.incompatibleIndexes);
     this.cachedGroupedIndexGenerationStateMetrics =
         ImmutableMap.copyOf(allIndexInfos.allIndexGenerationsGrouped());
   }
@@ -653,8 +601,6 @@ public class DefaultConfigManager implements ConfigManager {
   public synchronized boolean isReplicationInitialized() {
     if (!this.replicationInitialized.get()) {
       // Only the live indexes matter here, since other indexes don't affect query availability.
-      // We can't rely on LifecycleManager because some indexes (e.g. VectorLite) aren't fully
-      // managed by it.
       boolean initialized =
           this.configState.indexCatalog.getIndexes().stream()
               .noneMatch(indexGeneration -> indexGeneration.getIndex().getStatus().isUnknown());

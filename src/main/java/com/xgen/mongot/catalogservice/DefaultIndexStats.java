@@ -5,7 +5,7 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.Indexes;
 import com.xgen.mongot.catalogservice.schema.IndexStatsEntry;
-import com.xgen.mongot.util.bson.parser.BsonDocumentParser;
+import com.xgen.mongot.metrics.MetricsFactory;
 import com.xgen.mongot.util.bson.parser.BsonParseException;
 import java.util.List;
 import java.util.Map;
@@ -75,7 +75,7 @@ public class DefaultIndexStats implements IndexStats {
         .flatMap(
             d -> {
               try {
-                return Stream.of(IndexStatsEntry.fromBson(BsonDocumentParser.fromRoot(d).build()));
+                return Stream.of(IndexStatsEntry.fromBsonDocument(d));
               } catch (BsonParseException e) {
                 LOG.atWarn()
                     .addKeyValue("document", d)
@@ -102,12 +102,15 @@ public class DefaultIndexStats implements IndexStats {
         Indexes.ascending(IndexStatsEntry.indexIdFilterKey()), new IndexOptions().background(true));
   }
 
-  public static DefaultIndexStats create(MongoClient mongoClient) {
-    return new DefaultIndexStats(new MetadataClient<>(mongoClient, COLLECTION_NAME));
+  public static DefaultIndexStats create(MongoClient mongoClient, MetricsFactory metricsFactory) {
+    return new DefaultIndexStats(
+        new MetadataClient<>(mongoClient, COLLECTION_NAME, metricsFactory));
   }
 
   @VisibleForTesting
-  static DefaultIndexStats createForTesting(MongoClient client, String databaseName) {
-    return new DefaultIndexStats(new MetadataClient<>(client, databaseName, COLLECTION_NAME));
+  static DefaultIndexStats createForTesting(
+      MongoClient client, String databaseName, MetricsFactory metricsFactory) {
+    return new DefaultIndexStats(
+        new MetadataClient<>(client, databaseName, COLLECTION_NAME, metricsFactory));
   }
 }

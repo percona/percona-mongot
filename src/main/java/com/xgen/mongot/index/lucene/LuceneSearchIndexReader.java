@@ -47,6 +47,7 @@ import com.xgen.mongot.index.query.MaterializedVectorSearchQuery;
 import com.xgen.mongot.index.query.OperatorQuery;
 import com.xgen.mongot.index.query.Pagination;
 import com.xgen.mongot.index.query.Query;
+import com.xgen.mongot.index.query.QueryExecutionContext;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.ReturnScope;
 import com.xgen.mongot.index.query.SearchQuery;
@@ -93,6 +94,13 @@ import org.apache.lucene.search.TotalHits;
 @SuppressWarnings("GuardedBy") // Uses LockGuard instead
 public class LuceneSearchIndexReader implements SearchIndexReader {
   private static final FluentLogger FLOGGER = FluentLogger.forEnclosingClass();
+
+  /**
+   * Estimated static bucket count above which a search aggregation query counts as high-cardinality
+   * for the per-index {@code numHighCardinalityAggQueries} metric. Exclusive: exactly this count
+   * does not count.
+   */
+  private static final long HIGH_CARDINALITY_AGG_THRESHOLD = 900_000;
 
   private final DynamicFeatureFlagRegistry dynamicFeatureFlagRegistry;
 
@@ -277,6 +285,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
   @Override
   public SearchProducerAndMetaResults query(
       Query query,
+      QueryExecutionContext context,
       QueryCursorOptions queryCursorOptions,
       BatchSizeStrategy batchSizeStrategy,
       QueryOptimizationFlags queryOptimizationFlags)
@@ -293,12 +302,20 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       ensureOpen("query");
       var searcherReference = createSearcherReference(query.concurrent());
       try {
-        return query(
-            query,
-            searcherReference,
-            queryCursorOptions,
-            batchSizeStrategy,
-            queryOptimizationFlags);
+        var searcher = searcherReference.getIndexSearcher();
+        DeadlineQueryTimeout.fromDeadline(context.deadlineTimestampMs())
+            .ifPresent(searcher::setTimeout);
+        var result =
+            query(
+                query,
+                searcherReference,
+                queryCursorOptions,
+                batchSizeStrategy,
+                queryOptimizationFlags);
+        // The searcher outlives this call inside the cursor, and later getMore searches must not
+        // inherit this command's deadline.
+        searcher.setTimeout(null);
+        return result;
       } catch (Exception e) {
         searcherReference.close();
         throw e;
@@ -427,6 +444,7 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
   @Override
   public SearchProducerAndMetaProducer intermediateQuery(
       SearchQuery query,
+      QueryExecutionContext context,
       QueryCursorOptions queryCursorOptions,
       BatchSizeStrategy batchSizeStrategy,
       QueryOptimizationFlags queryOptimizationFlags)
@@ -443,12 +461,18 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
       ensureOpen("query");
       var searcherReference = createSearcherReference(query.concurrent());
       try {
-        return intermediateQuery(
-            query,
-            searcherReference,
-            queryCursorOptions,
-            batchSizeStrategy,
-            queryOptimizationFlags);
+        var searcher = searcherReference.getIndexSearcher();
+        DeadlineQueryTimeout.fromDeadline(context.deadlineTimestampMs())
+            .ifPresent(searcher::setTimeout);
+        var result =
+            intermediateQuery(
+                query,
+                searcherReference,
+                queryCursorOptions,
+                batchSizeStrategy,
+                queryOptimizationFlags);
+        searcher.setTimeout(null);
+        return result;
       } catch (Exception e) {
         searcherReference.close();
         throw e;
@@ -1710,23 +1734,55 @@ public class LuceneSearchIndexReader implements SearchIndexReader {
    * feature flag): rejects the aggregation before any bucket state is allocated when the estimated
    * total bucket count exceeds {@code aggregationMaxBuckets}. The estimate assumes every unique
    * grouping value survives the filter, so it over-rejects rather than risking an OOM.
+   *
+   * <p>The estimate is computed whether or not the flag is on: a non-rejected query whose estimate
+   * exceeds {@link #HIGH_CARDINALITY_AGG_THRESHOLD} is recorded as a high-cardinality aggregation
+   * via {@code queryingMetricsUpdater}, only while {@link
+   * DynamicFeatureFlags#HIGH_CARDINALITY_AGG_METRIC} is enabled (off by default; disabling it makes
+   * the metric go quiet and resolves any alert on it). Note this counts one query once per
+   * partition of a partitioned index, against that partition's cardinality, since each partition
+   * has its own reader.
    */
   private void validateAggregationBucketLimit(
       AggregationCollector aggregationCollector, LuceneIndexSearcherReference searcherReference)
       throws IOException, InvalidQueryException {
-    if (!this.dynamicFeatureFlagRegistry.evaluateClusterInvariant(
-        DynamicFeatureFlags.SEARCH_AGGREGATION_BUCKET_LIMIT)) {
+    boolean bucketLimitEnabled =
+        this.dynamicFeatureFlagRegistry.evaluateClusterInvariant(
+            DynamicFeatureFlags.SEARCH_AGGREGATION_BUCKET_LIMIT);
+    // With both consumers off, skip the estimate entirely: nothing rejects on it and nothing
+    // counts it, so it must not stay on the hot path.
+    if (!bucketLimitEnabled
+        && !this.dynamicFeatureFlagRegistry.evaluateClusterInvariant(
+            DynamicFeatureFlags.HIGH_CARDINALITY_AGG_METRIC)) {
       return;
     }
+    long estimate;
     try {
-      AggregationValidator.validateBucketLimit(
-          aggregationCollector,
-          searcherReference.getIndexSearcher().getIndexReader(),
-          this.aggregationMaxBuckets);
+      estimate =
+          AggregationValidator.validateBucketLimit(
+              aggregationCollector,
+              searcherReference.getIndexSearcher().getIndexReader(),
+              // With the flag off, compute the estimate without ever rejecting.
+              bucketLimitEnabled ? this.aggregationMaxBuckets : Long.MAX_VALUE);
     } catch (AggregationValidator.AggregationValidationException e) {
       getSearchAggregationMetricsReporter().recordBucketLimitRejection();
       throw new InvalidQueryException(e.getMessage());
     }
+    if (shouldRecordHighCardinalityAggQuery(this.dynamicFeatureFlagRegistry, estimate)) {
+      this.queryingMetricsUpdater.recordHighCardinalityAggQuery();
+    }
+  }
+
+  /**
+   * Whether a query whose estimated static bucket count is {@code estimate} counts toward the
+   * {@code numHighCardinalityAggQueries} metric: above the (exclusive) threshold and not killed by
+   * the {@link DynamicFeatureFlags#HIGH_CARDINALITY_AGG_METRIC} flag.
+   */
+  @VisibleForTesting
+  static boolean shouldRecordHighCardinalityAggQuery(
+      DynamicFeatureFlagRegistry registry, long estimate) {
+    return estimate > HIGH_CARDINALITY_AGG_THRESHOLD
+        && registry.evaluateClusterInvariant(DynamicFeatureFlags.HIGH_CARDINALITY_AGG_METRIC);
   }
 
   /**
