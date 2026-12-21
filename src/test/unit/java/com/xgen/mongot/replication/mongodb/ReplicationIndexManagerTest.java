@@ -33,6 +33,8 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.Appender;
 import com.google.errorprone.annotations.Keep;
 import com.mongodb.MongoException;
 import com.mongodb.MongoNamespace;
@@ -67,12 +69,15 @@ import com.xgen.mongot.replication.mongodb.ReplicationIndexManager.FailedIndexAc
 import com.xgen.mongot.replication.mongodb.common.AutoEmbeddingCommitMetadata;
 import com.xgen.mongot.replication.mongodb.common.BufferlessIdOrderInitialSyncResumeInfo;
 import com.xgen.mongot.replication.mongodb.common.BufferlessNaturalOrderInitialSyncResumeInfo;
+import com.xgen.mongot.replication.mongodb.common.BufferlessParallelNaturalOrderInitialSyncResumeInfo;
 import com.xgen.mongot.replication.mongodb.common.ChangeStreamResumeInfo;
 import com.xgen.mongot.replication.mongodb.common.DocumentIndexer;
 import com.xgen.mongot.replication.mongodb.common.IndexCommitUserData;
 import com.xgen.mongot.replication.mongodb.common.IndexStateInfo;
 import com.xgen.mongot.replication.mongodb.common.InitialSyncException;
 import com.xgen.mongot.replication.mongodb.common.InitialSyncResumeInfo;
+import com.xgen.mongot.replication.mongodb.common.PartitionResumeInfo;
+import com.xgen.mongot.replication.mongodb.common.PauseInitialSyncException;
 import com.xgen.mongot.replication.mongodb.common.PeriodicIndexCommitter;
 import com.xgen.mongot.replication.mongodb.common.SteadyStateException;
 import com.xgen.mongot.replication.mongodb.initialsync.InitialSyncQueue;
@@ -84,6 +89,7 @@ import com.xgen.mongot.replication.mongodb.synonyms.SynonymMappingManagerFactory
 import com.xgen.mongot.util.Crash;
 import com.xgen.mongot.util.FieldPath;
 import com.xgen.mongot.util.regex.RegexLimitExceededException;
+import com.xgen.testing.TestUtils;
 import com.xgen.testing.mongot.index.IndexMetricsUpdaterBuilder;
 import com.xgen.testing.mongot.index.definition.SearchIndexDefinitionBuilder;
 import com.xgen.testing.mongot.index.definition.VectorIndexDefinitionBuilder;
@@ -101,6 +107,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -208,6 +215,32 @@ public class ReplicationIndexManagerTest {
     // initial sync path, which clears the index.
     try (Mocks mocks =
         Mocks.initialSyncResumeCurrentIndexVersion(Mocks.NATURAL_ORDER_INITIAL_SYNC_RESUME_INFO)) {
+      verify(mocks.initialSyncQueue, timeout(1000))
+          .enqueue(
+              any(),
+              eq(MOCK_INDEX_DEFINITION_GENERATION),
+              any(),
+              any(),
+              anyBoolean(),
+              anyBoolean());
+
+      verify(mocks.documentIndexer, timeout(1000)).clearIndex(any());
+      verify(mocks.initialSyncQueue, never())
+          .enqueueResume(any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
+    }
+  }
+
+  /**
+   * A parallel token's record ids are node-local in exactly the same way, so it has to be dropped
+   * on the same terms. This is the likeliest way to meet one: an FCIS restore copies the commit
+   * user data of an index that was still mid-initial-sync on another host.
+   */
+  @Test
+  public void testInitialSyncResumeClearsIndexWhenParallelNaturalOrderScanNoLongerSupported()
+      throws Exception {
+    try (Mocks mocks =
+        Mocks.initialSyncResumeCurrentIndexVersion(
+            Mocks.PARALLEL_NATURAL_ORDER_INITIAL_SYNC_RESUME_INFO)) {
       verify(mocks.initialSyncQueue, timeout(1000))
           .enqueue(
               any(),
@@ -331,6 +364,52 @@ public class ReplicationIndexManagerTest {
           InitialSyncException.Type.RESUMABLE_TRANSIENT.name(),
           ReplicationIndexManager.exceptionClassWithErrorCode(causeException),
           "mongod");
+    }
+  }
+
+  @Test
+  public void scheduleResumableResync_pause_logsWithoutStackTrace() throws Exception {
+    var logger = TestUtils.getClassLogger(ReplicationIndexManager.class);
+    Appender<ILoggingEvent> appender = mock();
+    logger.addAppender(appender);
+    var pause = PauseInitialSyncException.forIndex(MOCK_INDEX_GENERATION_ID.indexId);
+    try (Mocks ignored =
+        Mocks.exceptionalInitialSync(
+            InitialSyncException.createResumableTransient(pause), Duration.ofDays(1))) {
+      verify(appender, timeout(5000))
+          .doAppend(
+              argThat(
+                  event ->
+                      event
+                              .getFormattedMessage()
+                              .equals("Initial sync is paused. Retrying in 86400000 milliseconds")
+                          && event.getThrowableProxy() == null));
+    } finally {
+      logger.detachAppender(appender);
+    }
+  }
+
+  @Test
+  public void scheduleResumableResync_otherError_keepsStackTrace() throws Exception {
+    var logger = TestUtils.getClassLogger(ReplicationIndexManager.class);
+    Appender<ILoggingEvent> appender = mock();
+    logger.addAppender(appender);
+    var failure = InitialSyncException.createResumableTransient(new MongoException("unexpected"));
+    try (Mocks ignored = Mocks.exceptionalInitialSync(failure, Duration.ofDays(1))) {
+      verify(appender, timeout(5000))
+          .doAppend(
+              argThat(
+                  event ->
+                      event
+                              .getFormattedMessage()
+                              .startsWith("Transient error while trying to sync ")
+                          && event.getThrowableProxy() != null
+                          && event
+                              .getThrowableProxy()
+                              .getClassName()
+                              .equals(InitialSyncException.class.getName())));
+    } finally {
+      logger.detachAppender(appender);
     }
   }
 
@@ -751,6 +830,17 @@ public class ReplicationIndexManagerTest {
           IndexManager.State.INITIAL_SYNC, IndexManager.State.STEADY_STATE);
     } finally {
       System.clearProperty(ReplicationIndexManager.FORCE_MERGE_MAX_NUM_SEGMENTS_PROPERTY);
+    }
+  }
+
+  @Test
+  public void testIndexSizeRefreshedBeforeSteadyStatusAfterInitialSync() throws Exception {
+    try (Mocks mocks = Mocks.successfulInitialSync()) {
+      InOrder inOrder = Mockito.inOrder(mocks.index);
+      inOrder.verify(mocks.index, timeout(1000)).refreshAndGetIndexSize();
+      inOrder
+          .verify(mocks.index, timeout(1000))
+          .setStatus(indexStatusWithCode(IndexStatus.StatusCode.STEADY));
     }
   }
 
@@ -1405,6 +1495,93 @@ public class ReplicationIndexManagerTest {
   }
 
   @Test
+  public void testSteadyStateResyncCountedWithParallelReadersEnabled() throws Exception {
+    var flags = FeatureFlags.withDefaults().enable(Feature.PARALLEL_CHANGE_STREAM_READERS).build();
+    try (Mocks mocks =
+        Mocks.exceptionalSteadyState(
+            SteadyStateException.createRequiresResync(new RuntimeException("unexpected")), flags)) {
+      verify(mocks.initialSyncQueue, timeout(5000))
+          .enqueue(
+              any(),
+              eq(MOCK_INDEX_DEFINITION_GENERATION),
+              any(),
+              any(),
+              anyBoolean(),
+              anyBoolean());
+
+      assertEquals(1.0, mocks.steadyStateResyncCount(), 0.01);
+    }
+  }
+
+  @Test
+  public void testSteadyStateResyncNotCountedWithParallelReadersDisabled() throws Exception {
+    try (Mocks mocks =
+        Mocks.exceptionalSteadyState(
+            SteadyStateException.createRequiresResync(new RuntimeException("unexpected")))) {
+      verify(mocks.initialSyncQueue, timeout(5000))
+          .enqueue(
+              any(),
+              eq(MOCK_INDEX_DEFINITION_GENERATION),
+              any(),
+              any(),
+              anyBoolean(),
+              anyBoolean());
+
+      assertEquals(0.0, mocks.steadyStateResyncCount(), 0.01);
+    }
+  }
+
+  @Test
+  public void testNonInvalidatingResyncCountedWithParallelReadersEnabled() throws Exception {
+    var flags = FeatureFlags.withDefaults().enable(Feature.PARALLEL_CHANGE_STREAM_READERS).build();
+    try (Mocks mocks =
+        Mocks.exceptionalSteadyState(
+            SteadyStateException.createNonInvalidatingResync(
+                new MongoException(286, "ChangeStreamHistoryLost")),
+            flags)) {
+      verify(mocks.index, timeout(5000))
+          .setStatus(indexStatusWithCode(IndexStatus.StatusCode.RECOVERING_NON_TRANSIENT));
+
+      assertEquals(1.0, mocks.steadyStateResyncCount(), 0.01);
+    }
+  }
+
+  @Test
+  public void testRenameResyncCountedWithParallelReadersEnabled() throws Exception {
+    var flags =
+        FeatureFlags.withDefaults()
+            .enable(Feature.PARALLEL_CHANGE_STREAM_READERS)
+            .enable(Feature.RESYNC_ON_RENAME_AFTER_MISSING_FULL_DOCUMENT)
+            .build();
+    try (Mocks mocks =
+        Mocks.exceptionalSteadyStateAfterMissingFullDocument(renamedException(), flags)) {
+      verify(mocks.index, timeout(5000))
+          .setStatus(indexStatusWithCode(IndexStatus.StatusCode.RECOVERING_NON_TRANSIENT));
+
+      assertEquals(1.0, mocks.steadyStateResyncCount(), 0.01);
+    }
+  }
+
+  @Test
+  public void testSteadyStateResyncNotCountedForAutoEmbeddingIndex() throws Exception {
+    var generation =
+        mockIndexGeneration(
+            SearchIndex.mockAutoEmbeddingSearchDefinition(SearchIndex.MOCK_INDEX_ID));
+    var flags = FeatureFlags.withDefaults().enable(Feature.PARALLEL_CHANGE_STREAM_READERS).build();
+    try (Mocks mocks =
+        Mocks.steadyState(
+            generation,
+            Mocks.exceptionalSteadyStateManager(
+                SteadyStateException.createRequiresResync(new RuntimeException("unexpected"))),
+            Optional.of(flags))) {
+      verify(mocks.initialSyncQueue, timeout(5000))
+          .enqueue(any(), any(), any(), any(), anyBoolean(), anyBoolean());
+
+      assertEquals(0.0, mocks.steadyStateResyncCount(), 0.01);
+    }
+  }
+
+  @Test
   public void testOplogFalloffSteadyStateException() throws Exception {
     var causeException = new MongoException(286, "ChangeStreamHistoryLost");
     try (Mocks mocks =
@@ -1492,6 +1669,60 @@ public class ReplicationIndexManagerTest {
       mocks.assertMetric(
           SteadyStateException.class, SteadyStateException.Type.RENAMED.name(), "None", "None");
     }
+  }
+
+  @Test
+  public void renamed_flagEnabledAndRecentMissingFullDocument_resyncsInsteadOfResuming()
+      throws Exception {
+    var flags =
+        FeatureFlags.withDefaults()
+            .enable(Feature.RESYNC_ON_RENAME_AFTER_MISSING_FULL_DOCUMENT)
+            .build();
+    try (Mocks mocks =
+        Mocks.exceptionalSteadyStateAfterMissingFullDocument(renamedException(), flags)) {
+      verify(mocks.index, timeout(5000))
+          .setStatus(indexStatusWithCode(IndexStatus.StatusCode.RECOVERING_NON_TRANSIENT));
+
+      verify(mocks.steadyStateManager, times(1))
+          .add(any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
+      mocks.assertMetric(
+          SteadyStateException.class, SteadyStateException.Type.RENAMED.name(), "None", "None");
+    }
+  }
+
+  @Test
+  public void renamed_flagEnabledAndNoMissingFullDocument_resumes() throws Exception {
+    var flags =
+        FeatureFlags.withDefaults()
+            .enable(Feature.RESYNC_ON_RENAME_AFTER_MISSING_FULL_DOCUMENT)
+            .build();
+    try (Mocks mocks = Mocks.exceptionalSteadyState(renamedException(), flags)) {
+      verify(mocks.steadyStateManager, timeout(10000).times(2))
+          .add(any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
+
+      verify(mocks.index, never())
+          .setStatus(indexStatusWithCode(IndexStatus.StatusCode.RECOVERING_NON_TRANSIENT));
+    }
+  }
+
+  @Test
+  public void renamed_flagDisabledAndRecentMissingFullDocument_resumes() throws Exception {
+    try (Mocks mocks =
+        Mocks.exceptionalSteadyStateAfterMissingFullDocument(
+            renamedException(), FeatureFlags.getDefault())) {
+      verify(mocks.steadyStateManager, timeout(10000).times(2))
+          .add(any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
+
+      verify(mocks.index, never())
+          .setStatus(indexStatusWithCode(IndexStatus.StatusCode.RECOVERING_NON_TRANSIENT));
+    }
+  }
+
+  private static SteadyStateException renamedException() {
+    return SteadyStateException.createRenamed(
+        ChangeStreamResumeInfo.create(
+            new MongoNamespace("database", "collection"),
+            ChangeStreamUtils.POST_BATCH_RESUME_TOKEN));
   }
 
   @Test
@@ -2396,6 +2627,17 @@ public class ReplicationIndexManagerTest {
         new BufferlessNaturalOrderInitialSyncResumeInfo(
             new BsonTimestamp(0, 0), new BsonDocument(), Optional.empty());
 
+    // The parallel counterpart, which an FCIS restore can just as easily deliver: snapshots are
+    // uploaded for indexes that are still mid-initial-sync.
+    static final InitialSyncResumeInfo PARALLEL_NATURAL_ORDER_INITIAL_SYNC_RESUME_INFO =
+        new BufferlessParallelNaturalOrderInitialSyncResumeInfo(
+            new BsonTimestamp(0, 0),
+            UUID.fromString("390a604a-4979-4d10-9f4f-3d2552224aee"),
+            List.of(
+                new PartitionResumeInfo(
+                    0, Optional.empty(), Optional.empty(), Optional.of(250L), false)),
+            Optional.empty());
+
     final ExecutorService executor;
     @Keep final MongotCursorManager cursorManager;
     final InitialSyncQueue initialSyncQueue;
@@ -2745,6 +2987,37 @@ public class ReplicationIndexManagerTest {
           Optional.of(featureFlags));
     }
 
+    /**
+     * Like {@link #exceptionalSteadyState(Throwable, FeatureFlags)}, but records an UPDATE to
+     * DELETE conversion on the index's metrics updater just before the exception, as change stream
+     * indexing does when an update arrives without a full document.
+     */
+    static Mocks exceptionalSteadyStateAfterMissingFullDocument(
+        Throwable t, FeatureFlags featureFlags) throws Exception {
+      AtomicBoolean firstTime = new AtomicBoolean(true);
+      Answer<CompletableFuture<Void>> answer =
+          invocation -> {
+            if (!firstTime.getAndSet(false)) {
+              return new CompletableFuture<>();
+            }
+            IndexMetricsUpdater metricsUpdater = invocation.getArgument(3);
+            metricsUpdater
+                .getIndexingMetricsUpdater()
+                .recordChangeStreamUpdateToDeleteConversions(1, 0);
+            return CompletableFuture.failedFuture(t);
+          };
+      return create(
+          Optional.of(
+              IndexCommitUserData.createChangeStreamResume(
+                  RESUME_INFO, IndexFormatVersion.CURRENT.versionNumber)),
+          HANGING_INITIAL_SYNC_QUEUE,
+          answer,
+          HANGING_SYNONYM_MANAGER,
+          Optional.empty(),
+          Optional.empty(),
+          Optional.of(featureFlags));
+    }
+
     static DerivedLocalIndexGeneration derivedSearchIndexGeneration() {
       SearchIndexDefinition rawDefinition =
           SearchIndex.mockAutoEmbeddingSearchDefinition(SearchIndex.MOCK_INDEX_ID);
@@ -2768,6 +3041,14 @@ public class ReplicationIndexManagerTest {
         com.xgen.mongot.index.IndexGeneration generation,
         Answer<CompletableFuture<Void>> steadyStateManagerAnswer)
         throws Exception {
+      return steadyState(generation, steadyStateManagerAnswer, Optional.empty());
+    }
+
+    static Mocks steadyState(
+        com.xgen.mongot.index.IndexGeneration generation,
+        Answer<CompletableFuture<Void>> steadyStateManagerAnswer,
+        Optional<FeatureFlags> featureFlags)
+        throws Exception {
       var resumeInfo =
           ChangeStreamResumeInfo.create(
               new MongoNamespace(
@@ -2784,7 +3065,7 @@ public class ReplicationIndexManagerTest {
           Optional.empty(),
           generation,
           Optional.empty(),
-          Optional.empty());
+          featureFlags);
     }
 
     static Mocks steadyState(CompletableFuture<Void> steadyStateFuture, FeatureFlags featureFlags)
@@ -3042,6 +3323,12 @@ public class ReplicationIndexManagerTest {
                   Tags.of("fromState", from.name(), "toState", to.name()))
               .count(),
           0.01);
+    }
+
+    double steadyStateResyncCount() {
+      return this.meterRegistry
+          .counter("replicationIndexManager.parallelChangeStreamReadersSteadyStateResyncs")
+          .count();
     }
 
     public <T> void assertMetric(Class<T> clazz, String type, String cause, String causeCategory) {

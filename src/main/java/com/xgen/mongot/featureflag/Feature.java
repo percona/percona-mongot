@@ -87,6 +87,9 @@ public enum Feature {
   FCIS_CONSISTENT_SNAPSHOTS_LEADERSHIP("fcisConsistentSnapshotsLeadership", State.DISABLED),
   FCIS_CONSISTENT_SNAPSHOTS_DOWNLOAD("fcisConsistentSnapshotsDownload", State.DISABLED),
   FCIS_INDEX_DATA_CONDITIONAL_WRITES("fcisIndexDataConditionalWrites", State.DISABLED),
+  // Enables validation of the definitionVersionId field available in the index definition against
+  // the value stored in the FCIS metadata objects in the blobstore.
+  VALIDATE_DEFINITION_VERSION_ID("validateDefinitionVersionId", State.DISABLED),
   // Enabled by default so Search Playground, which does not consult the feature flag system, can
   // serve $search facet aggregations. MMS can still disable it per group via the conf call.
   SEARCH_AGGREGATION("searchAggregation", State.ENABLED),
@@ -139,7 +142,18 @@ public enum Feature {
   // Kill switch for SourceCollectionCountUpdater, in case its hourly collStats calls prove costly.
   // Named for the off action so the updater runs by default and MMS can stop it by writing true.
   FORCE_DISABLE_SOURCE_COLLECTION_COUNT_UPDATER(
-      "forceDisableSourceCollectionCountUpdater", State.DISABLED);
+      "forceDisableSourceCollectionCountUpdater", State.DISABLED),
+  // After a collection rename, the server resolves updateLookup by the new name, so updates mongot
+  // has not read yet arrive without a full document and are converted to DELETEs, permanently
+  // dropping those documents. When enabled, a rename that follows such a conversion within the
+  // last 30 minutes resyncs the index (the current index keeps serving queries) instead of
+  // resuming. The conversion time is kept in memory only, so a restart in that window is missed.
+  RESYNC_ON_RENAME_AFTER_MISSING_FULL_DOCUMENT(
+      "resyncOnRenameAfterMissingFullDocument", State.DISABLED),
+  // Uses a dedicated thread pool for snapshotter downloads instead of reusing the index
+  // initialization thread pool.
+  USE_DEDICATED_SNAPSHOTTER_DOWNLOAD_THREAD_POOL(
+      "useDedicatedSnapshotterDownloadThreadPool", State.DISABLED);
 
   private final String name;
   private final State defaultState;

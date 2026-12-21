@@ -10,6 +10,7 @@ import com.xgen.mongot.index.definition.IndexDefinition;
 import com.xgen.mongot.index.definition.SearchIndexCapabilities;
 import com.xgen.mongot.index.definition.VectorIndexCapabilities;
 import com.xgen.mongot.index.query.CollectorQuery;
+import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.Query;
 import com.xgen.mongot.index.query.collectors.Collector;
@@ -33,6 +34,7 @@ import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
 import java.io.Closeable;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -319,6 +321,8 @@ public class IndexMetricsUpdater implements Closeable {
     private final Map<Bytes, Counter> changeStreamEventSizeCounters;
     private final Counter updatesDeletedMissingFullDocument;
     private final Counter updatesDeletedMissingDocumentId;
+    private final UpdateToDeleteConversionTracker updateToDeleteConversionTracker =
+        new UpdateToDeleteConversionTracker();
     private final Counter bloomFilterIdPostingCreatedCounter;
     private final Counter lucene99IdPostingCreatedCounter;
 
@@ -536,6 +540,17 @@ public class IndexMetricsUpdater implements Closeable {
         int missingFullDocument, int missingDocumentId) {
       this.updatesDeletedMissingFullDocument.increment(missingFullDocument);
       this.updatesDeletedMissingDocumentId.increment(missingDocumentId);
+      if (missingFullDocument > 0 || missingDocumentId > 0) {
+        this.updateToDeleteConversionTracker.recordConversion();
+      }
+    }
+
+    /**
+     * Returns true if a change stream UPDATE was converted to a DELETE within the given window
+     * ending now. In memory only: reset when mongot restarts.
+     */
+    public boolean hasRecentUpdateToDeleteConversion(Duration window) {
+      return this.updateToDeleteConversionTracker.hasConversionWithin(window);
     }
 
     @VisibleForTesting
@@ -585,6 +600,12 @@ public class IndexMetricsUpdater implements Closeable {
     private static final FluentLogger flogger = FluentLogger.forEnclosingClass();
     private final PerIndexMetricsFactory metricsFactory;
     private final Counter totalQueryCounter;
+
+    /**
+     * Number of executed search aggregation queries whose estimated static bucket count exceeds the
+     * high-cardinality threshold. Per-index, so it appears in the IndexStats snapshot.
+     */
+    private final Counter highCardinalityAggQueriesCounter;
 
     // Sum of invalidQueryCounter and internallyFailedQueryCounter.
     private final Counter failedQueryCounter;
@@ -805,6 +826,9 @@ public class IndexMetricsUpdater implements Closeable {
       MetricsFactory processMetricsFactory = metricsFactory.getProcessMetricsFactory();
       this.totalQueryCounter =
           metricsFactory.perIndexCounter("totalQueries", indexFeatureVersionTag.and(indexTypeTags));
+      this.highCardinalityAggQueriesCounter =
+          metricsFactory.perIndexCounter(
+              "highCardinalityAggQueries", indexFeatureVersionTag.and(indexTypeTags));
       this.failedQueryCounter =
           metricsFactory.perIndexCounter(
               "failedQueries", indexFeatureVersionTag.and(indexTypeTags));
@@ -977,6 +1001,11 @@ public class IndexMetricsUpdater implements Closeable {
       return this.totalQueryCounter;
     }
 
+    /** Records a search aggregation whose estimated static bucket count is above the threshold. */
+    public void recordHighCardinalityAggQuery() {
+      this.highCardinalityAggQueriesCounter.increment();
+    }
+
     public Counter getFailedQueryCounter() {
       return this.failedQueryCounter;
     }
@@ -1081,8 +1110,14 @@ public class IndexMetricsUpdater implements Closeable {
      * — search terms, filter values and embedding vectors are customer content, and this log is
      * operator-readable and shipped to log aggregation. The exception's own message and stack
      * trace, attached via {@code withCause}, are what identify the failure itself.
+     *
+     * <p>A query that exceeded its deadline is neither malformed nor an internal failure, so it is
+     * not counted here. The commands count timeouts separately.
      */
     public void handleQueryException(Exception e, String queryContext) {
+      if (e instanceof DeadlineExceededException) {
+        return;
+      }
       this.failedQueryCounter.increment();
       if (e instanceof InvalidQueryException) {
         flogger.atWarning().atMostEvery(1, TimeUnit.HOURS).withCause(e).log(
@@ -1287,6 +1322,7 @@ public class IndexMetricsUpdater implements Closeable {
           this.failedQueryCounter,
           this.lenientFailureCounter,
           this.searchGetMoreCommandCounter,
+          this.highCardinalityAggQueriesCounter,
           this.searchResultBatchLatencyTimer,
           this.tokenFacetsStateRefreshLatencyTimer,
           this.stringFacetsStateRefreshLatencyTimer,

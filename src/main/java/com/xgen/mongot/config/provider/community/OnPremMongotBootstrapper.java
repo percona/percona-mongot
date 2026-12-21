@@ -53,6 +53,7 @@ import com.xgen.mongot.logging.Logging;
 import com.xgen.mongot.metrics.BuildInfoMetrics;
 import com.xgen.mongot.metrics.Instrumentation;
 import com.xgen.mongot.metrics.MeterAndFtdcRegistry;
+import com.xgen.mongot.metrics.MetricsFactory;
 import com.xgen.mongot.metrics.ThreadPoolResourceMetrics;
 import com.xgen.mongot.metrics.cache.ScrapeCacheConfig;
 import com.xgen.mongot.metrics.ftdc.Ftdc;
@@ -252,9 +253,12 @@ public class OnPremMongotBootstrapper {
 
     // InitialSyncHostProvider starts replica-set discovery when it's first instantiated. Initiate
     // it early in the bootstrap process so as a best-effort it can be ready before first use.
+    // One factory for the whole process: OidcCallbackFactory memoizes a callback per config, and
+    // the metrics factory is not part of that key, so a second instance would silently diverge.
+    var oidcMetricsFactory = new MetricsFactory("oidc", meterRegistry);
     var initialSyncHostProvider =
         new InitialSyncHostProvider(
-            config.syncSourceConfig(), meterRegistry, this.oidcCallbackFactory);
+            config.syncSourceConfig(), meterRegistry, this.oidcCallbackFactory, oidcMetricsFactory);
 
     var indexCatalog = new DefaultIndexCatalog();
     // Shared with the ConfigManager, which registers the journal entries it cannot parse.
@@ -322,7 +326,10 @@ public class OnPremMongotBootstrapper {
 
     var syncSourceConfig =
         syncSourceConfig(
-            config.syncSourceConfig(), initialSyncHostProvider, this.oidcCallbackFactory);
+            config.syncSourceConfig(),
+            initialSyncHostProvider,
+            this.oidcCallbackFactory,
+            oidcMetricsFactory);
     var mongoDbMetadataClient =
         new MongoDbMetadataClient(Optional.of(syncSourceConfig), meterRegistry);
     mongoDbMetadataClient.refreshServerInfo();
@@ -416,7 +423,8 @@ public class OnPremMongotBootstrapper {
             configManager,
             metadataService,
             clusterTopologyGuard,
-            serverLifecycles.servers);
+            serverLifecycles.servers,
+            incompatibleIndexes);
     var healthCheckServer =
         createHealthCheckServer(config, meterRegistry, healthManager, readinessChecker);
 
@@ -443,7 +451,8 @@ public class OnPremMongotBootstrapper {
         () -> prometheusServerOptional.ifPresent(PrometheusServer::shutdown),
         () -> ftdcReporterLifecycle.ifPresent(f -> f.stop.run()),
         metadataUpdater::stop,
-        configManager::close,
+        // Also closes configManager, but only after an in-flight update finishes.
+        configMonitor::stop,
         healthCheckServer::stop,
         diskMonitor::stop,
         metadataService::close,
@@ -473,20 +482,21 @@ public class OnPremMongotBootstrapper {
   private static SyncSourceConfig syncSourceConfig(
       com.xgen.mongot.config.provider.community.SyncSourceConfig communitySyncSourceConfig,
       InitialSyncHostProvider initialSyncHostProvider,
-      OidcCallbackFactory oidcCallbackFactory) {
+      OidcCallbackFactory oidcCallbackFactory,
+      MetricsFactory oidcMetrics) {
 
     var replicaSet = communitySyncSourceConfig.replicaSet();
     var replicationReadPreference = communitySyncSourceConfig.getReplicationReaderReadPreference();
 
     var mongodClusterReplicationUri =
         ConnectionInfoFactory.getClusterConnectionInfo(
-            replicaSet, replicationReadPreference, oidcCallbackFactory);
+            replicaSet, replicationReadPreference, oidcCallbackFactory, oidcMetrics);
 
     // Default the read-preference to secondary-preferred. Callers should override to primary where
     // applicable.
     var mongodClusterReadWriteUri =
         ConnectionInfoFactory.getClusterConnectionInfo(
-            replicaSet, ReadPreference.secondaryPreferred(), oidcCallbackFactory);
+            replicaSet, ReadPreference.secondaryPreferred(), oidcCallbackFactory, oidcMetrics);
 
     var mongosClusterReadWriteUri =
         communitySyncSourceConfig
@@ -494,7 +504,10 @@ public class OnPremMongotBootstrapper {
             .map(
                 router ->
                     ConnectionInfoFactory.getClusterConnectionInfo(
-                        router, ReadPreference.secondaryPreferred(), oidcCallbackFactory));
+                        router,
+                        ReadPreference.secondaryPreferred(),
+                        oidcCallbackFactory,
+                        oidcMetrics));
 
     // The InitialSyncHostProvider may not have finished replica-set discovery and is not 'ready'
     // yet. If that's the case the SyncSourceConfig will be configured with empty single host
@@ -1084,7 +1097,8 @@ public class OnPremMongotBootstrapper {
             indexCatalog,
             mvMetadataCatalog,
             autoEmbeddingMongoClient,
-            dynamicFeatureFlagRegistry);
+            dynamicFeatureFlagRegistry,
+            new InitialSyncPauseState());
 
     var lifecycleManager =
         CommonUtils.getLifecycleManager(
@@ -1203,7 +1217,8 @@ public class OnPremMongotBootstrapper {
             featureFlags,
             initialSyncSourceConfig,
             initialSyncHostProvider,
-            catalogAccessGuard);
+            catalogAccessGuard,
+            meterRegistry);
     return PeriodicConfigMonitor.create(configUpdater, DEFAULT_CONFIG_UPDATE_PERIOD, meterRegistry);
   }
 

@@ -60,6 +60,7 @@
         "fcisConsistentSnapshotsLeadership": true,
         "fcisConsistentSnapshotsDownload": true,
         "fcisIndexDataConditionalWrites": true,
+        "validateDefinitionVersionId": true,
         "searchAggregation": true,
         "byteBinaryQuantization": true,
         "resetStaleInternalSearchCheckpoint": true,
@@ -75,7 +76,9 @@
         "aeResyncIdOrderTripwireFailFast": true,
         "aeResyncHashJoin": true,
         "oidcAuth": true,
-        "forceDisableSourceCollectionCountUpdater": true
+        "forceDisableSourceCollectionCountUpdater": true,
+        "resyncOnRenameAfterMissingFullDocument": true,
+        "useDedicatedSnapshotterDownloadThreadPool": true
       }
     },
     {
@@ -122,6 +125,7 @@
         "fcisConsistentSnapshotsLeadership": false,
         "fcisConsistentSnapshotsDownload": false,
         "fcisIndexDataConditionalWrites": false,
+        "validateDefinitionVersionId": false,
         "searchAggregation": false,
         "byteBinaryQuantization": false,
         "resetStaleInternalSearchCheckpoint": false,
@@ -136,7 +140,9 @@
         "aeResyncIdOrderTripwireFailFast": false,
         "aeResyncHashJoin": false,
         "oidcAuth": false,
-        "forceDisableSourceCollectionCountUpdater": false
+        "forceDisableSourceCollectionCountUpdater": false,
+        "resyncOnRenameAfterMissingFullDocument": false,
+        "useDedicatedSnapshotterDownloadThreadPool": false
       }
     }
   ],

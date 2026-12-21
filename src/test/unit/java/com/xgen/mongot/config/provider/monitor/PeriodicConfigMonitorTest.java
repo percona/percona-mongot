@@ -1,13 +1,17 @@
 package com.xgen.mongot.config.provider.monitor;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 import com.xgen.mongot.config.updater.ConfigUpdater;
 import com.xgen.mongot.config.updater.RetriableConfigUpdateException;
@@ -15,12 +19,15 @@ import com.xgen.mongot.util.Condition;
 import com.xgen.mongot.util.Crash;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
 
 public class PeriodicConfigMonitorTest {
@@ -234,5 +241,39 @@ public class PeriodicConfigMonitorTest {
 
     assertTrue("stop() unexpectedly took " + elapsedMs + "ms", elapsedMs < 2_000L);
     verify(this.mockUpdater).close();
+  }
+
+  @Test
+  public void stop_updateInFlight_waitsForUpdateBeforeClosingUpdater() throws Exception {
+    // PS4M-47: the shutdown hook relies on stop() closing the updater only after update() returns.
+    CountDownLatch updateStarted = new CountDownLatch(1);
+    CountDownLatch releaseUpdate = new CountDownLatch(1);
+    doAnswer(
+            invocation -> {
+              updateStarted.countDown();
+              releaseUpdate.await(30, TimeUnit.SECONDS);
+              return null;
+            })
+        .when(this.mockUpdater)
+        .update();
+
+    this.monitor =
+        PeriodicConfigMonitor.create(
+            this.mockUpdater, Duration.ofMillis(10), new SimpleMeterRegistry());
+    this.monitor.start();
+    assertTrue("update() never started", updateStarted.await(5, TimeUnit.SECONDS));
+
+    CompletableFuture<Void> stopped = CompletableFuture.runAsync(this.monitor::stop);
+
+    assertThrows(TimeoutException.class, () -> stopped.get(200, TimeUnit.MILLISECONDS));
+    verify(this.mockUpdater, never()).close();
+
+    releaseUpdate.countDown();
+    stopped.get(5, TimeUnit.SECONDS);
+
+    InOrder order = inOrder(this.mockUpdater);
+    order.verify(this.mockUpdater).update();
+    order.verify(this.mockUpdater).close();
+    verifyNoMoreInteractions(this.mockUpdater);
   }
 }

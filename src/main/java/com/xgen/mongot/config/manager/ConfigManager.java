@@ -7,6 +7,7 @@ import com.xgen.mongot.index.definition.SearchIndexDefinition;
 import com.xgen.mongot.index.definition.VectorIndexDefinition;
 import com.xgen.mongot.util.mongodb.SyncSourceConfig;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import org.bson.types.ObjectId;
@@ -33,13 +34,17 @@ public interface ConfigManager extends CachedIndexInfoProvider {
    *     was readable. Only pass ids from a listing that <em>succeeded</em>: a failed read of the
    *     authoritative source must never reach this method, or every index would look unreadable and
    *     nothing would ever be deleted.
+   * @param unreadableLatestIndexes the unparseable definitions behind a subset of {@code
+   *     unreadableDesiredIds}, so they can be surfaced without a second read of the authoritative
+   *     source. Pass an empty map when there are none.
    */
   void update(
       List<VectorIndexDefinition> vectorDefinitions,
       List<SearchIndexDefinition> searchDefinitions,
       List<OverriddenBaseAnalyzerDefinition> analyzerDefinitions,
       Set<UUID> directMongodCollectionSet,
-      Set<ObjectId> unreadableDesiredIds);
+      Set<ObjectId> unreadableDesiredIds,
+      Map<ObjectId, IncompatibleLatestIndex> unreadableLatestIndexes);
 
   /**
    * Updates the sync source config, shutting down and restarting replication if it has changed. If
@@ -53,15 +58,6 @@ public interface ConfigManager extends CachedIndexInfoProvider {
 
   /** Determine if the replication manager has been initialized after startup. */
   boolean isReplicationInitialized();
-
-  /**
-   * Enqueues index generations that were deferred until their initialization prerequisites became
-   * available.
-   *
-   * <p>Defaults to a no-op so callers can invoke through the {@link ConfigManager} type. {@link
-   * DefaultConfigManager} also runs it each primary update cycle as a backstop.
-   */
-  default void promoteReadyIndexes() {}
 
   void close();
 }
