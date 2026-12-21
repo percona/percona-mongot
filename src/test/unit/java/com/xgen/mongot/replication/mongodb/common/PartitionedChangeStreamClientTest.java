@@ -16,6 +16,7 @@ import com.xgen.mongot.metrics.MetricsFactory;
 import com.xgen.mongot.util.mongodb.BatchMongoClient;
 import com.xgen.mongot.util.mongodb.Errors;
 import com.xgen.testing.mongot.replication.mongodb.ChangeStreamUtils;
+import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -32,6 +33,9 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.bson.BsonArray;
+import org.bson.BsonBinary;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.BsonString;
@@ -864,29 +868,61 @@ public class PartitionedChangeStreamClientTest {
   }
 
   @Test
-  public void resume_copiesTokensAtOwnershipBoundaries() throws Exception {
-    var restartToken = ChangeStreamUtils.invalidateResumeToken(new BsonTimestamp(100, 0));
-    var expectedRestartToken = restartToken.clone();
-    var firstToken = ChangeStreamUtils.resumeToken(new BsonTimestamp(101, 0));
-    var secondToken = ChangeStreamUtils.resumeToken(new BsonTimestamp(102, 0));
-    var readers = List.of(reader(batch(firstToken)), reader(batch(secondToken)));
-    try (var client =
-        PartitionedChangeStreamClient.resume(
-            2,
-            restartToken,
-            this.mongoClient,
-            (mongo, partition, start) -> {
-              restartToken.clear();
-              return readers.get(partition.partitionId());
-            },
-            Runnable::run,
-            SteadyStateException::wrapIfThrows)) {
-      var first = client.getNext();
-      assertThat(first.getPostBatchResumeToken()).isEqualTo(expectedRestartToken);
+  public void getNext_readerProgress_preservesRestartAndPreviousCheckpoints() throws Exception {
+    var restartToken = token(0);
+    var firstToken = token(10);
+    var readers = List.of(reader(batch(firstToken), batch(30)), reader(batch(20), batch(40)));
+    try (var client = resumedClient(restartToken, readers, Runnable::run)) {
+      var initial = client.getNext().getPostBatchResumeToken();
+      var previous = client.getNext().getPostBatchResumeToken();
 
-      first.getPostBatchResumeToken().clear();
+      assertThat(client.getNext().getPostBatchResumeToken()).isEqualTo(token(20));
+      assertThat(client.getNext().getPostBatchResumeToken()).isEqualTo(token(30));
 
-      assertThat(client.getNext().getPostBatchResumeToken()).isEqualTo(firstToken);
+      assertThat(restartToken).isEqualTo(token(0));
+      assertThat(initial).isEqualTo(token(0));
+      assertThat(firstToken).isEqualTo(token(10));
+      assertThat(previous).isEqualTo(token(10));
+    }
+  }
+
+  @Test
+  public void getNext_extraTokenFields_preservesContentsAsReadersAdvance() throws Exception {
+    var sourceToken =
+        token(10)
+            .append("_typeBits", new BsonBinary(new byte[] {1, 2}))
+            .append("extra", new BsonDocument("array", new BsonArray(List.of(new BsonInt32(3)))));
+    var expectedToken = sourceToken.clone();
+    var readers = List.of(reader(batch(sourceToken), batch(30)), reader(batch(20)));
+    try (var client = resumedClient(sourceToken, readers, Runnable::run)) {
+      var initial = client.getNext().getPostBatchResumeToken();
+      var previous = client.getNext().getPostBatchResumeToken();
+
+      assertThat(client.getNext().getPostBatchResumeToken()).isEqualTo(token(20));
+
+      assertThat(sourceToken).isEqualTo(expectedToken);
+      assertThat(initial).isEqualTo(expectedToken);
+      assertThat(previous).isEqualTo(expectedToken);
+    }
+  }
+
+  @Test
+  public void getNext_rawTokens_preservesContentsAsReadersAdvance() throws Exception {
+    var restartToken = new RawBsonDocument(token(10), new BsonDocumentCodec());
+    var firstToken = new RawBsonDocument(token(20), new BsonDocumentCodec());
+    var readers = List.of(reader(batch(firstToken), batch(40)), reader(batch(30)));
+    try (var client = resumedClient(restartToken, readers, Runnable::run)) {
+      var initial = client.getNext().getPostBatchResumeToken();
+      var previous = client.getNext().getPostBatchResumeToken();
+
+      assertThat(client.getNext().getPostBatchResumeToken()).isEqualTo(token(30));
+
+      assertThat(restartToken).isEqualTo(token(10));
+      assertThat(initial).isInstanceOf(RawBsonDocument.class);
+      assertThat(initial).isEqualTo(token(10));
+      assertThat(firstToken).isEqualTo(token(20));
+      assertThat(previous).isInstanceOf(RawBsonDocument.class);
+      assertThat(previous).isEqualTo(token(20));
     }
   }
 
@@ -1182,10 +1218,12 @@ public class PartitionedChangeStreamClientTest {
     var second = reader(batch(20, event(19)), boundary);
     var third = reader(batch(30, event(29)), batch(40), boundary);
     try (var client = client(List.of(first, second, third), Runnable::run)) {
+      assertLifecycleCounters(0, 0);
       var secondBatch = client.getNext();
       var thirdBatch = client.getNext();
       var emptyBatch = client.getNext();
 
+      assertLifecycleCounters(1, 0);
       assertThat(secondBatch.getRawEvents()).containsExactly(event(19));
       assertThat(secondBatch.getPostBatchResumeToken()).isEqualTo(START_TOKEN);
       assertThat(secondBatch.getPartition()).hasValue(new ChangeStreamPartition(1, 3));
@@ -1198,8 +1236,10 @@ public class PartitionedChangeStreamClientTest {
       verify(third, times(2)).getNext();
 
       var retainedDocuments = client.getNext();
+      assertLifecycleCounters(1, 0);
       var lifecycle = client.getNext();
 
+      assertLifecycleCounters(1, 1);
       assertThat(retainedDocuments.getRawEvents()).containsExactly(event(10));
       assertThat(retainedDocuments.getPostBatchResumeToken()).isEqualTo(START_TOKEN);
       assertThat(retainedDocuments.getPartition()).hasValue(new ChangeStreamPartition(0, 3));
@@ -1212,6 +1252,7 @@ public class PartitionedChangeStreamClientTest {
           .hasMessageThat()
           .isEqualTo("All lifecycle batches have been returned");
       assertThrows(IllegalStateException.class, client::getNext);
+      assertLifecycleCounters(1, 1);
       verify(first).getNext();
       verify(second, times(2)).getNext();
       verify(third, times(3)).getNext();
@@ -1236,8 +1277,10 @@ public class PartitionedChangeStreamClientTest {
     try (var client = client(List.of(first, second, third), Runnable::run)) {
       var firstBatch = client.getNext();
       var secondBatch = client.getNext();
+      assertLifecycleCounters(1, 0);
       var finalBatch = client.getNext();
 
+      assertLifecycleCounters(1, 1);
       assertThat(firstBatch.getRawEvents())
           .containsExactly(
               event(10), event(11, "update"), event(12, "replace"), event(13, "delete"))
@@ -1282,8 +1325,10 @@ public class PartitionedChangeStreamClientTest {
                 event(50, "invalidate")));
     try (var client = client(List.of(first, second, third), Runnable::run)) {
       var firstDocuments = client.getNext();
+      assertLifecycleCounters(1, 0);
       var finalBatch = client.getNext();
 
+      assertLifecycleCounters(1, 1);
       assertThat(firstDocuments.getRawEvents()).containsExactly(event(10));
       assertThat(firstDocuments.getPostBatchResumeToken()).isEqualTo(START_TOKEN);
       assertThat(firstDocuments.getPartition()).hasValue(new ChangeStreamPartition(0, 3));
@@ -1332,6 +1377,7 @@ public class PartitionedChangeStreamClientTest {
     try (var client = client(first, second)) {
       var finalBatch = client.getNext();
 
+      assertLifecycleCounters(1, 1);
       assertThat(finalBatch.getRawEvents())
           .containsExactly(event(20), event(49, "rename"), event(50, "invalidate"))
           .inOrder();
@@ -1428,6 +1474,7 @@ public class PartitionedChangeStreamClientTest {
     try (var client = client(List.of(first), Runnable::run)) {
       assertThat(assertThrows(SteadyStateException.class, client::getNext))
           .isSameInstanceAs(failure);
+      assertLifecycleCounters(1, 0);
       verify(first, times(3)).getNext();
     }
   }
@@ -1521,15 +1568,18 @@ public class PartitionedChangeStreamClientTest {
       try {
         var normal = this.caller.submit(client::getNext);
         assertThat(fetchingInvalidate.await(10, TimeUnit.SECONDS)).isTrue();
+        assertLifecycleCounters(1, 0);
 
         assertThat(normal.get(10, TimeUnit.SECONDS).getRawEvents()).containsExactly(event(20));
         var lifecycle = this.caller.submit(client::getNext);
         assertThat(lifecycle.isDone()).isFalse();
         releaseInvalidate.countDown();
         assertThat(lifecycle.get(10, TimeUnit.SECONDS).getRawEvents()).containsExactly(event(10));
+        assertLifecycleCounters(1, 0);
         assertThat(client.getNext().getRawEvents())
             .containsExactly(event(49, "rename"), event(50, "invalidate"))
             .inOrder();
+        assertLifecycleCounters(1, 1);
         verify(first, times(2)).getNext();
         verify(second, times(2)).getNext();
       } finally {
@@ -1549,6 +1599,7 @@ public class PartitionedChangeStreamClientTest {
       assertThat(result.getPartition()).hasValue(new ChangeStreamPartition(0, 1));
       assertThrows(IllegalStateException.class, client::getNext);
 
+      assertLifecycleCounters(1, 1);
       verify(first).getNext();
     }
   }
@@ -1560,6 +1611,7 @@ public class PartitionedChangeStreamClientTest {
       assertThat(client.getNext().getRawEvents()).containsExactly(event(10, "dropDatabase"));
       assertThrows(IllegalStateException.class, client::getNext);
 
+      assertLifecycleCounters(1, 1);
       verify(first).getNext();
     }
   }
@@ -1571,6 +1623,7 @@ public class PartitionedChangeStreamClientTest {
       assertThat(client.getNext().getRawEvents()).containsExactly(event(10, "invalidate"));
       assertThrows(IllegalStateException.class, client::getNext);
 
+      assertLifecycleCounters(1, 1);
       verify(first).getNext();
     }
   }
@@ -1640,12 +1693,14 @@ public class PartitionedChangeStreamClientTest {
       var waiting =
           this.caller.submit(() -> assertThrows(IllegalStateException.class, client::getNext));
       assertThat(fetchingInvalidate.await(10, TimeUnit.SECONDS)).isTrue();
+      assertLifecycleCounters(1, 0);
 
       client.close();
 
       assertThat(waiting.get(10, TimeUnit.SECONDS))
           .hasMessageThat()
           .isEqualTo("Change stream client is closed");
+      assertLifecycleCounters(1, 0);
       verify(first).close();
       verify(second, times(2)).getNext();
     }
@@ -1676,6 +1731,65 @@ public class PartitionedChangeStreamClientTest {
       List<ChangeStreamMongoClient<SteadyStateException>> readers, Executor executor)
       throws Exception {
     return pacingClient(readers, executor, 0, 60);
+  }
+
+  @Test
+  public void metrics_nonLifecycleBatches_leaveCountersAtZero() throws Exception {
+    var source = reader(batch(10, event(10)), batch(20), batch(30, event(30, "unknownOperation")));
+    try (var client = client(List.of(source), Runnable::run)) {
+      assertLifecycleCounters(0, 0);
+
+      client.getNext();
+      client.getNext();
+      client.getNext();
+
+      assertLifecycleCounters(0, 0);
+    }
+  }
+
+  @Test
+  public void metrics_concurrentLifecycleReaders_countOncePerClient() throws Exception {
+    var boundary = batch(50, event(49, "rename"), event(50, "invalidate"));
+    var started = new CountDownLatch(2);
+    var first = reader(boundary);
+    var second = reader(boundary);
+    when(first.getNext()).thenAnswer(unused -> awaitBothReaders(started, boundary));
+    when(second.getNext()).thenAnswer(unused -> awaitBothReaders(started, boundary));
+    try (var client = client(List.of(first, second), this.executor)) {
+      client.getNext();
+
+      assertLifecycleCounters(1, 1);
+    }
+  }
+
+  @Test
+  public void metrics_separateClients_accumulateLifecycleCounts() throws Exception {
+    var boundary = batch(50, event(49, "rename"), event(50, "invalidate"));
+    try (var first = client(List.of(reader(boundary)), Runnable::run);
+        var second = client(List.of(reader(boundary)), Runnable::run)) {
+      first.getNext();
+      assertLifecycleCounters(1, 1);
+
+      second.getNext();
+      assertLifecycleCounters(2, 2);
+    }
+  }
+
+  private void assertLifecycleCounters(double observed, double delivered) {
+    assertThat(
+            this.meterRegistry
+                .get("changestream.partitionLifecycleEvents")
+                .tag("stage", "observed")
+                .counter()
+                .count())
+        .isEqualTo(observed);
+    assertThat(
+            this.meterRegistry
+                .get("changestream.partitionLifecycleEvents")
+                .tag("stage", "delivered")
+                .counter()
+                .count())
+        .isEqualTo(delivered);
   }
 
   @Test
@@ -1738,6 +1852,90 @@ public class PartitionedChangeStreamClientTest {
   }
 
   @Test
+  public void metrics_readerStates_countsOpenReadersUntilClosed() throws Exception {
+    var client =
+        metricsPacingClient(List.of(reader(timedBatch(105)), reader(timedBatch(105))), 100, 60);
+    assertThat(readerCount("idle")).isEqualTo(2.0);
+
+    client.close();
+    assertThat(readerCount("idle")).isEqualTo(0.0);
+  }
+
+  @Test
+  public void metrics_readerStates_sharedAcrossClients() throws Exception {
+    var metrics = metrics();
+    var first =
+        metricsPacingClient(
+            List.of(reader(timedBatch(105)), reader(timedBatch(105))), 100, 60, metrics);
+    var second = metricsPacingClient(List.of(reader(timedBatch(105))), 100, 60, metrics);
+    assertThat(readerCount("idle")).isEqualTo(3.0);
+
+    first.close();
+    assertThat(readerCount("idle")).isEqualTo(1.0);
+    second.close();
+    assertThat(readerCount("idle")).isEqualTo(0.0);
+  }
+
+  @Test
+  public void metrics_readerStates_lifecycleReaderIsFinished() throws Exception {
+    var dropAt200 =
+        new ChangeStreamBatch(
+            List.of(event(5, "drop")),
+            new BsonDocument("_data", new BsonString("82%08X00000001".formatted(200))),
+            Optional.of(new BsonTimestamp(1, 1)));
+    var finishing = reader(dropAt200);
+    var live = reader(timedBatch(105), timedBatch(110));
+    try (var client = metricsPacingClient(List.of(finishing, live), 100, 60)) {
+      client.getNext(); // finishing retains its drop; live's batch is returned
+      assertThat(readerCount("finished")).isEqualTo(1.0);
+      assertThat(readerCount("idle")).isEqualTo(1.0);
+    }
+  }
+
+  @Test
+  public void metrics_readerStates_pacedReaderIsPaused() throws Exception {
+    var fast = reader(timedBatch(200), timedBatch(210));
+    var slow = reader(timedBatch(105), timedBatch(190));
+    try (var client = metricsPacingClient(List.of(fast, slow), 100, 10)) {
+      client.getNext(); // fast delivered; fast.optime = 200
+      client.getNext(); // slowest 100: fast pauses; slow delivered
+      assertThat(readerCount("paused")).isEqualTo(1.0);
+      assertThat(readerCount("idle")).isEqualTo(1.0);
+    }
+  }
+
+  @Test
+  public void metrics_readerStates_inFlightFetchIsActive() throws Exception {
+    var started = new CountDownLatch(1);
+    var releaseFetch = new CountDownLatch(1);
+    var unblocked = new CountDownLatch(1);
+    var readersClosed = new CountDownLatch(1);
+    var stuck = blockedReader(started, releaseFetch, unblocked, readersClosed);
+    var client =
+        new PartitionedChangeStreamClient<SteadyStateException>(
+            List.of(stuck, reader(timedBatch(105))),
+            this.executor,
+            SteadyStateException::wrapIfThrows,
+            ChangeStreamUtils.resumeToken(new BsonTimestamp(100, 0)),
+            new BsonTimestamp(100, 0),
+            Duration.ofSeconds(60),
+            metrics());
+
+    assertThat(client.getNext()).isNotNull(); // the second reader's batch
+    assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+    assertThat(readerCount("active")).isEqualTo(1.0);
+    assertThat(readerCount("idle")).isEqualTo(1.0);
+
+    // A fetch that completes after close is no longer counted.
+    client.close();
+    releaseFetch.countDown();
+    assertThat(unblocked.await(10, TimeUnit.SECONDS)).isTrue();
+    assertThat(readersClosed.await(10, TimeUnit.SECONDS)).isTrue();
+    assertThat(readerCount("active")).isEqualTo(0.0);
+    assertThat(readerCount("idle")).isEqualTo(0.0);
+  }
+
+  @Test
   public void metrics_gap_sampledWhileEveryReaderIsStalledOrPaused() throws Exception {
     // Reader A is stuck mid-fetch at its start optime; reader B delivers one batch, crosses the
     // pacing gap, and is paused. No reader completes another batch, so the second getNext blocks
@@ -1756,7 +1954,7 @@ public class PartitionedChangeStreamClientTest {
             ChangeStreamUtils.resumeToken(new BsonTimestamp(100, 0)),
             new BsonTimestamp(100, 0),
             Duration.ofSeconds(60),
-            new MetricsFactory("changestream", this.meterRegistry));
+            metrics());
     client.getNextPollInterval = Duration.ofMillis(20);
 
     var first = this.caller.submit(client::getNext);
@@ -1785,10 +1983,118 @@ public class PartitionedChangeStreamClientTest {
     assertThat(readersClosed.await(10, TimeUnit.SECONDS)).isTrue();
   }
 
+  @Test
+  public void metrics_lag_followsMajorityOptimeWhileEveryReaderIsStalledOrPaused()
+      throws Exception {
+    // Reader A is stuck at 100 and reader B is paused at 161, so no batch delivers a newer server
+    // time. Lag must still grow as the periodically refreshed majority optime advances.
+    var started = new CountDownLatch(1);
+    var releaseFetch = new CountDownLatch(1);
+    var unblocked = new CountDownLatch(1);
+    var readersClosed = new CountDownLatch(1);
+    var stuck = blockedReader(started, releaseFetch, unblocked, readersClosed);
+    var pausedPeer = reader(serverTimedBatch(161, 161));
+    var majorityOptime = new AtomicReference<Optional<BsonTimestamp>>(Optional.empty());
+    var client =
+        new PartitionedChangeStreamClient<SteadyStateException>(
+            List.of(stuck, pausedPeer),
+            this.executor,
+            SteadyStateException::wrapIfThrows,
+            ChangeStreamUtils.resumeToken(new BsonTimestamp(100, 0)),
+            new BsonTimestamp(100, 0),
+            Duration.ofSeconds(60),
+            metrics(),
+            majorityOptime::get);
+    client.getNextPollInterval = Duration.ofMillis(20);
+
+    var first = this.caller.submit(client::getNext);
+    assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+    assertThat(first.get(10, TimeUnit.SECONDS)).isNotNull(); // B's batch, optime 161
+
+    var second = this.caller.submit(client::getNext);
+    var stuckLag = partitionLag("0");
+    var pausedLag = partitionLag("1");
+    majorityOptime.set(Optional.of(new BsonTimestamp(200, 1)));
+    awaitMax(stuckLag, 100.0);
+    majorityOptime.set(Optional.of(new BsonTimestamp(300, 1)));
+    awaitMax(stuckLag, 200.0);
+    awaitMax(pausedLag, 139.0);
+
+    assertThat(stuckLag.max()).isEqualTo(200.0); // 300 - 100
+    assertThat(pausedLag.max()).isEqualTo(139.0); // 300 - 161
+
+    // Close first so the marker, not the released fetch, wakes the blocked getNext.
+    client.close();
+    assertThrows(ExecutionException.class, () -> second.get(10, TimeUnit.SECONDS));
+    releaseFetch.countDown();
+    assertThat(unblocked.await(10, TimeUnit.SECONDS)).isTrue();
+    assertThat(readersClosed.await(10, TimeUnit.SECONDS)).isTrue();
+  }
+
+  @Test
+  public void metrics_lag_usesBatchServerTimeWhenNewerThanMajorityOptime() throws Exception {
+    var fast = reader(serverTimedBatch(200, 20000));
+    var slow = reader(serverTimedBatch(105, 10000));
+    doAnswer(
+            invocation -> {
+              ((Runnable) invocation.getArgument(0)).run();
+              return null;
+            })
+        .when(this.fetchExecutor)
+        .execute(any(Runnable.class));
+    try (var client =
+        new PartitionedChangeStreamClient<SteadyStateException>(
+            List.of(fast, slow),
+            this.fetchExecutor,
+            SteadyStateException::wrapIfThrows,
+            ChangeStreamUtils.resumeToken(new BsonTimestamp(100, 0)),
+            new BsonTimestamp(100, 0),
+            Duration.ofSeconds(60),
+            metrics(),
+            () -> Optional.of(new BsonTimestamp(5000, 1)))) {
+      client.getNext(); // pass 1 measures against the majority optime (5000); fast delivers 20000
+      client.getNext(); // pass 2 measures against the newer batch server time (20000)
+
+      // Partition 0 is the fast reader, at optime 200 after its first delivery.
+      assertThat(partitionLag("0").totalAmount()).isEqualTo(4900.0 + 19800.0);
+    }
+  }
+
+  private DistributionSummary partitionLag(String partition) {
+    return this.meterRegistry
+        .get("changestream.partitionReaderLagSeconds")
+        .tag("partition", partition)
+        .summary();
+  }
+
+  private static void awaitMax(DistributionSummary summary, double expected)
+      throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (summary.max() < expected && System.nanoTime() < deadline) {
+      Thread.sleep(20);
+    }
+  }
+
+  /** A batch whose token decodes to optime {@code seconds} and whose server time is separate. */
+  private static ChangeStreamBatch serverTimedBatch(int seconds, int commandSeconds) {
+    var token = new BsonDocument("_data", new BsonString("82%08X00000001".formatted(seconds)));
+    return new ChangeStreamBatch(
+        List.of(), token, Optional.of(new BsonTimestamp(commandSeconds, 1)));
+  }
+
   private PartitionedChangeStreamClient<SteadyStateException> metricsPacingClient(
       List<ChangeStreamMongoClient<SteadyStateException>> readers,
       int startSeconds,
       long gapSeconds)
+      throws Exception {
+    return metricsPacingClient(readers, startSeconds, gapSeconds, metrics());
+  }
+
+  private PartitionedChangeStreamClient<SteadyStateException> metricsPacingClient(
+      List<ChangeStreamMongoClient<SteadyStateException>> readers,
+      int startSeconds,
+      long gapSeconds,
+      PartitionedChangeStreamClient.Metrics metrics)
       throws Exception {
     doAnswer(
             invocation -> {
@@ -1804,7 +2110,20 @@ public class PartitionedChangeStreamClientTest {
         ChangeStreamUtils.resumeToken(new BsonTimestamp(startSeconds, 0)),
         new BsonTimestamp(startSeconds, 0),
         Duration.ofSeconds(gapSeconds),
+        metrics);
+  }
+
+  private PartitionedChangeStreamClient.Metrics metrics() {
+    return new PartitionedChangeStreamClient.Metrics(
         new MetricsFactory("changestream", this.meterRegistry));
+  }
+
+  private double readerCount(String state) {
+    return this.meterRegistry
+        .get("changestream.partitionReaderStates")
+        .tag("state", state)
+        .gauge()
+        .value();
   }
 
   private PartitionedChangeStreamClient<SteadyStateException> pacingClient(
@@ -1825,7 +2144,8 @@ public class PartitionedChangeStreamClientTest {
         SteadyStateException::wrapIfThrows,
         ChangeStreamUtils.resumeToken(new BsonTimestamp(startSeconds, 0)),
         new BsonTimestamp(startSeconds, 0),
-        Duration.ofSeconds(gapSeconds));
+        Duration.ofSeconds(gapSeconds),
+        metrics());
   }
 
   private static ChangeStreamBatch timedBatch(int seconds) {

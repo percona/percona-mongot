@@ -27,6 +27,7 @@ import com.xgen.mongot.featureflag.FeatureFlags;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlagRegistry;
 import com.xgen.mongot.featureflag.dynamic.DynamicFeatureFlags;
 import com.xgen.mongot.index.BatchProducer;
+import com.xgen.mongot.index.CountMetaBatchProducer;
 import com.xgen.mongot.index.DocumentEvent;
 import com.xgen.mongot.index.DocumentMetadata;
 import com.xgen.mongot.index.FacetBucket;
@@ -49,8 +50,10 @@ import com.xgen.mongot.index.lucene.merge.InstrumentedConcurrentMergeScheduler;
 import com.xgen.mongot.index.lucene.searcher.LuceneIndexSearcher;
 import com.xgen.mongot.index.lucene.searcher.QueryCacheProvider;
 import com.xgen.mongot.index.query.CollectorQuery;
+import com.xgen.mongot.index.query.DeadlineExceededException;
 import com.xgen.mongot.index.query.InvalidQueryException;
 import com.xgen.mongot.index.query.OperatorQuery;
+import com.xgen.mongot.index.query.QueryExecutionContext;
 import com.xgen.mongot.index.query.QueryOptimizationFlags;
 import com.xgen.mongot.index.query.SearchQuery;
 import com.xgen.mongot.index.query.operators.CompoundOperator;
@@ -96,6 +99,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import org.apache.lucene.index.TieredMergePolicy;
 import org.bson.BsonArray;
@@ -318,10 +322,17 @@ public class MultiLuceneSearchIndexReaderTest {
   private static SearchProducerAndMetaResults query(
       InitializedSearchIndex index, SearchQuery queryDefinition)
       throws IOException, InvalidQueryException, InterruptedException {
+    return query(index, queryDefinition, QueryExecutionContext.empty());
+  }
+
+  private static SearchProducerAndMetaResults query(
+      InitializedSearchIndex index, SearchQuery queryDefinition, QueryExecutionContext context)
+      throws IOException, InvalidQueryException, InterruptedException {
     return index
         .getReader()
         .query(
             queryDefinition,
+            context,
             QueryCursorOptions.empty(),
             BatchSizeStrategySelector.forQuery(queryDefinition, QueryCursorOptions.empty()),
             QueryOptimizationFlags.DEFAULT_OPTIONS);
@@ -330,10 +341,17 @@ public class MultiLuceneSearchIndexReaderTest {
   private static SearchProducerAndMetaProducer intermediateQuery(
       InitializedSearchIndex index, SearchQuery queryDefinition)
       throws IOException, InvalidQueryException, InterruptedException {
+    return intermediateQuery(index, queryDefinition, QueryExecutionContext.empty());
+  }
+
+  private static SearchProducerAndMetaProducer intermediateQuery(
+      InitializedSearchIndex index, SearchQuery queryDefinition, QueryExecutionContext context)
+      throws IOException, InvalidQueryException, InterruptedException {
     return index
         .getReader()
         .intermediateQuery(
             queryDefinition,
+            context,
             QueryCursorOptions.empty(),
             BatchSizeStrategySelector.forQuery(queryDefinition, QueryCursorOptions.empty()),
             QueryOptimizationFlags.DEFAULT_OPTIONS);
@@ -511,6 +529,24 @@ public class MultiLuceneSearchIndexReaderTest {
         FieldDefinitionBuilder.builder()
             .token(TokenFieldDefinitionBuilder.builder().build())
             .build();
+    testDrillSidewaysGenericForStringType(queryType, filterFieldDefinition);
+  }
+
+  /**
+   * Drill sideways scores with a scorer that only accepts the whole document range, so Lucene's
+   * chunked timeout must not be applied to it. A deadline that has not passed must leave the facet
+   * results unchanged.
+   */
+  @Theory
+  public void query_drillSidewaysWithDeadlineNotPassed_returnsTheSameFacets(
+      @FromDataPoints("allQueryTypes") QueryType queryType) throws Exception {
+    this.queryContext =
+        QueryExecutionContext.withDeadline(Optional.of(System.currentTimeMillis() + 600_000));
+    FieldDefinition filterFieldDefinition =
+        FieldDefinitionBuilder.builder()
+            .token(TokenFieldDefinitionBuilder.builder().build())
+            .build();
+
     testDrillSidewaysGenericForStringType(queryType, filterFieldDefinition);
   }
 
@@ -940,6 +976,9 @@ public class MultiLuceneSearchIndexReaderTest {
     this.searchIndexNoPartition.getWriter().updateIndex(docEvent);
   }
 
+  /** The context the meta results helper queries with. Tests that need a deadline replace it. */
+  private QueryExecutionContext queryContext = QueryExecutionContext.empty();
+
   private MetaResults executeQueryAndGetMetaResults(
       InitializedSearchIndex index, QueryType queryType, SearchQuery queryDefinition)
       throws IOException, InvalidQueryException, InterruptedException, ReaderClosedException {
@@ -949,12 +988,12 @@ public class MultiLuceneSearchIndexReaderTest {
         switch (queryType) {
           case INTERMEDIATE -> {
             SearchProducerAndMetaProducer searchProducerAndMetaProducer =
-                intermediateQuery(index, queryDefinition);
+                intermediateQuery(index, queryDefinition, this.queryContext);
             FacetMergingBatchProducer metaBatchProducer =
                 (FacetMergingBatchProducer) searchProducerAndMetaProducer.metaBatchProducer;
             yield metaBatchProducer.getMetaResultsAndClose(queryDefinition.count().type());
           }
-          case NON_INTERMEDIATE -> query(index, queryDefinition).metaResults;
+          case NON_INTERMEDIATE -> query(index, queryDefinition, this.queryContext).metaResults;
         };
     Check.argNotNull(metaResults, "metaResults");
     return metaResults;
@@ -1007,6 +1046,7 @@ public class MultiLuceneSearchIndexReaderTest {
     SearchProducerAndMetaResults result =
         multiReader.query(
             QUERY_DEFINITION,
+            QueryExecutionContext.empty(),
             QueryCursorOptions.empty(),
             BatchSizeStrategySelector.forQuery(QUERY_DEFINITION, QueryCursorOptions.empty()),
             new QueryOptimizationFlags(true));
@@ -1069,6 +1109,7 @@ public class MultiLuceneSearchIndexReaderTest {
         () ->
             multiReader.intermediateQuery(
                 QUERY_DEFINITION,
+                QueryExecutionContext.empty(),
                 QueryCursorOptions.empty(),
                 BatchSizeStrategySelector.forQuery(QUERY_DEFINITION, QueryCursorOptions.empty()),
                 QueryOptimizationFlags.DEFAULT_OPTIONS));
@@ -1160,9 +1201,89 @@ public class MultiLuceneSearchIndexReaderTest {
   private static LuceneSearchIndexReader succeededPartitionReturning(BatchProducer producer)
       throws Exception {
     LuceneSearchIndexReader partition = mock(LuceneSearchIndexReader.class);
-    Mockito.when(partition.query(any(), any(), any(), any()))
+    Mockito.when(partition.query(any(), any(), any(), any(), any()))
         .thenReturn(new SearchProducerAndMetaResults(producer, MetaResults.EMPTY));
     return partition;
+  }
+
+  @Test
+  public void query_contextOfTheCaller_isPassedToEverySequentialPartition() throws Exception {
+    var context =
+        QueryExecutionContext.withDeadline(Optional.of(System.currentTimeMillis() + 600_000));
+    LuceneSearchIndexReader succeededPartition =
+        succeededPartitionReturning(mock(BatchProducer.class));
+    LuceneSearchIndexReader failingPartition = failingPartition();
+    var multiReader =
+        new MultiLuceneSearchIndexReader(
+            List.of(succeededPartition, failingPartition),
+            drillSidewaysEnabledRegistry(),
+            Optional.empty());
+
+    Assert.assertThrows(
+        IOException.class,
+        () ->
+            multiReader.query(
+                QUERY_DEFINITION,
+                context,
+                QueryCursorOptions.empty(),
+                BatchSizeStrategySelector.forQuery(QUERY_DEFINITION, QueryCursorOptions.empty()),
+                QueryOptimizationFlags.DEFAULT_OPTIONS));
+
+    verify(succeededPartition).query(any(), eq(context), any(), any(), any());
+    verify(failingPartition).query(any(), eq(context), any(), any(), any());
+  }
+
+  @Test
+  public void query_contextOfTheCaller_isPassedToEveryConcurrentPartition() throws Exception {
+    var context =
+        QueryExecutionContext.withDeadline(Optional.of(System.currentTimeMillis() + 600_000));
+    LuceneSearchIndexReader firstPartition = failingPartition();
+    LuceneSearchIndexReader secondPartition = failingPartition();
+    var multiReader =
+        new MultiLuceneSearchIndexReader(
+            List.of(firstPartition, secondPartition),
+            drillSidewaysEnabledRegistry(),
+            Optional.of(this.concurrentSearchExecutor));
+
+    Assert.assertThrows(
+        IOException.class,
+        () ->
+            multiReader.query(
+                QUERY_DEFINITION,
+                context,
+                QueryCursorOptions.empty(),
+                BatchSizeStrategySelector.forQuery(QUERY_DEFINITION, QueryCursorOptions.empty()),
+                QueryOptimizationFlags.DEFAULT_OPTIONS));
+
+    verify(firstPartition).query(any(), eq(context), any(), any(), any());
+    verify(secondPartition).query(any(), eq(context), any(), any(), any());
+  }
+
+  @Test
+  public void intermediateQuery_contextOfTheCaller_isPassedToEveryConcurrentPartition()
+      throws Exception {
+    var context =
+        QueryExecutionContext.withDeadline(Optional.of(System.currentTimeMillis() + 600_000));
+    LuceneSearchIndexReader firstPartition = failingPartition();
+    LuceneSearchIndexReader secondPartition = failingPartition();
+    var multiReader =
+        new MultiLuceneSearchIndexReader(
+            List.of(firstPartition, secondPartition),
+            drillSidewaysEnabledRegistry(),
+            Optional.of(this.concurrentSearchExecutor));
+
+    Assert.assertThrows(
+        IOException.class,
+        () ->
+            multiReader.intermediateQuery(
+                QUERY_DEFINITION,
+                context,
+                QueryCursorOptions.empty(),
+                BatchSizeStrategySelector.forQuery(QUERY_DEFINITION, QueryCursorOptions.empty()),
+                QueryOptimizationFlags.DEFAULT_OPTIONS));
+
+    verify(firstPartition).intermediateQuery(any(), eq(context), any(), any(), any());
+    verify(secondPartition).intermediateQuery(any(), eq(context), any(), any(), any());
   }
 
   /** A real partition of the partitioned test index, which acquires a real searcher. */
@@ -1177,9 +1298,9 @@ public class MultiLuceneSearchIndexReaderTest {
   /** A partition that fails every query, which a real partition cannot be made to do. */
   private static LuceneSearchIndexReader failingPartition() throws Exception {
     LuceneSearchIndexReader partition = mock(LuceneSearchIndexReader.class);
-    Mockito.when(partition.query(any(), any(), any(), any()))
+    Mockito.when(partition.query(any(), any(), any(), any(), any()))
         .thenThrow(new IOException("partition failure"));
-    Mockito.when(partition.intermediateQuery(any(), any(), any(), any()))
+    Mockito.when(partition.intermediateQuery(any(), any(), any(), any(), any()))
         .thenThrow(new IOException("partition failure"));
     return partition;
   }
@@ -1189,6 +1310,7 @@ public class MultiLuceneSearchIndexReaderTest {
       throws IOException, InvalidQueryException, InterruptedException {
     return multiReader.query(
         QUERY_DEFINITION,
+        QueryExecutionContext.empty(),
         QueryCursorOptions.empty(),
         BatchSizeStrategySelector.forQuery(QUERY_DEFINITION, QueryCursorOptions.empty()),
         flags);
@@ -1479,6 +1601,7 @@ public class MultiLuceneSearchIndexReaderTest {
             .getReader()
             .query(
                 queryDefinition,
+                QueryExecutionContext.empty(),
                 QueryCursorOptions.empty(),
                 BatchSizeStrategySelector.forQuery(queryDefinition, QueryCursorOptions.empty()),
                 QueryOptimizationFlags.DEFAULT_OPTIONS)
@@ -1764,10 +1887,11 @@ public class MultiLuceneSearchIndexReaderTest {
       throws Exception {
     LuceneSearchIndexReader firstReader = mock(LuceneSearchIndexReader.class);
     LuceneSearchIndexReader secondReader = mock(LuceneSearchIndexReader.class);
-    Mockito.when(firstReader.query(any(), any(), any(), any())).thenThrow(first);
-    Mockito.when(secondReader.query(any(), any(), any(), any())).thenThrow(second);
-    Mockito.when(firstReader.intermediateQuery(any(), any(), any(), any())).thenThrow(first);
-    Mockito.when(secondReader.intermediateQuery(any(), any(), any(), any())).thenThrow(second);
+    Mockito.when(firstReader.query(any(), any(), any(), any(), any())).thenThrow(first);
+    Mockito.when(secondReader.query(any(), any(), any(), any(), any())).thenThrow(second);
+    Mockito.when(firstReader.intermediateQuery(any(), any(), any(), any(), any())).thenThrow(first);
+    Mockito.when(secondReader.intermediateQuery(any(), any(), any(), any(), any()))
+        .thenThrow(second);
     var multiReader =
         new MultiLuceneSearchIndexReader(
             List.of(firstReader, secondReader),
@@ -1783,12 +1907,14 @@ public class MultiLuceneSearchIndexReaderTest {
             case NON_INTERMEDIATE ->
                 multiReader.query(
                     QUERY_DEFINITION,
+                    QueryExecutionContext.empty(),
                     QueryCursorOptions.empty(),
                     batchSizeStrategy,
                     QueryOptimizationFlags.DEFAULT_OPTIONS);
             case INTERMEDIATE ->
                 multiReader.intermediateQuery(
                     QUERY_DEFINITION,
+                    QueryExecutionContext.empty(),
                     QueryCursorOptions.empty(),
                     batchSizeStrategy,
                     QueryOptimizationFlags.DEFAULT_OPTIONS);
@@ -1807,9 +1933,9 @@ public class MultiLuceneSearchIndexReaderTest {
     LuceneSearchIndexReader mockReader2 = mock(LuceneSearchIndexReader.class);
 
     // First reader throws IOException
-    Mockito.when(mockReader1.query(any(), any(), any(), any())).thenThrow(originalException);
+    Mockito.when(mockReader1.query(any(), any(), any(), any(), any())).thenThrow(originalException);
     // Second reader would succeed but exception should propagate first
-    Mockito.when(mockReader2.query(any(), any(), any(), any()))
+    Mockito.when(mockReader2.query(any(), any(), any(), any(), any()))
         .thenReturn(new SearchProducerAndMetaResults(mock(BatchProducer.class), MetaResults.EMPTY));
 
     MultiLuceneSearchIndexReader multiReader =
@@ -1827,6 +1953,7 @@ public class MultiLuceneSearchIndexReaderTest {
             () ->
                 multiReader.query(
                     QUERY_DEFINITION,
+                    QueryExecutionContext.empty(),
                     QueryCursorOptions.empty(),
                     batchSizeStrategy,
                     QueryOptimizationFlags.DEFAULT_OPTIONS));
@@ -1844,8 +1971,8 @@ public class MultiLuceneSearchIndexReaderTest {
     LuceneSearchIndexReader mockReader1 = mock(LuceneSearchIndexReader.class);
     LuceneSearchIndexReader mockReader2 = mock(LuceneSearchIndexReader.class);
 
-    Mockito.when(mockReader1.query(any(), any(), any(), any())).thenThrow(originalException);
-    Mockito.when(mockReader2.query(any(), any(), any(), any()))
+    Mockito.when(mockReader1.query(any(), any(), any(), any(), any())).thenThrow(originalException);
+    Mockito.when(mockReader2.query(any(), any(), any(), any(), any()))
         .thenReturn(new SearchProducerAndMetaResults(mock(BatchProducer.class), MetaResults.EMPTY));
 
     MultiLuceneSearchIndexReader multiReader =
@@ -1863,6 +1990,7 @@ public class MultiLuceneSearchIndexReaderTest {
             () ->
                 multiReader.query(
                     QUERY_DEFINITION,
+                    QueryExecutionContext.empty(),
                     QueryCursorOptions.empty(),
                     batchSizeStrategy,
                     QueryOptimizationFlags.DEFAULT_OPTIONS));
@@ -1880,8 +2008,8 @@ public class MultiLuceneSearchIndexReaderTest {
     LuceneSearchIndexReader mockReader1 = mock(LuceneSearchIndexReader.class);
     LuceneSearchIndexReader mockReader2 = mock(LuceneSearchIndexReader.class);
 
-    Mockito.when(mockReader1.query(any(), any(), any(), any())).thenThrow(originalException);
-    Mockito.when(mockReader2.query(any(), any(), any(), any()))
+    Mockito.when(mockReader1.query(any(), any(), any(), any(), any())).thenThrow(originalException);
+    Mockito.when(mockReader2.query(any(), any(), any(), any(), any()))
         .thenReturn(new SearchProducerAndMetaResults(mock(BatchProducer.class), MetaResults.EMPTY));
 
     MultiLuceneSearchIndexReader multiReader =
@@ -1899,6 +2027,7 @@ public class MultiLuceneSearchIndexReaderTest {
             () ->
                 multiReader.query(
                     QUERY_DEFINITION,
+                    QueryExecutionContext.empty(),
                     QueryCursorOptions.empty(),
                     batchSizeStrategy,
                     QueryOptimizationFlags.DEFAULT_OPTIONS));
@@ -1917,8 +2046,8 @@ public class MultiLuceneSearchIndexReaderTest {
 
     SearchProducerAndMetaResults mockResult =
         new SearchProducerAndMetaResults(mock(BatchProducer.class), MetaResults.EMPTY);
-    Mockito.when(mockReader1.query(any(), any(), any(), any())).thenReturn(mockResult);
-    Mockito.when(mockReader2.query(any(), any(), any(), any())).thenReturn(mockResult);
+    Mockito.when(mockReader1.query(any(), any(), any(), any(), any())).thenReturn(mockResult);
+    Mockito.when(mockReader2.query(any(), any(), any(), any(), any())).thenReturn(mockResult);
 
     MultiLuceneSearchIndexReader multiReader =
         new MultiLuceneSearchIndexReader(
@@ -1929,13 +2058,14 @@ public class MultiLuceneSearchIndexReaderTest {
     // Should not throw any exception
     multiReader.query(
         QUERY_DEFINITION,
+        QueryExecutionContext.empty(),
         QueryCursorOptions.empty(),
         BatchSizeStrategySelector.forQuery(QUERY_DEFINITION, QueryCursorOptions.empty()),
         QueryOptimizationFlags.DEFAULT_OPTIONS);
 
     // Verify both readers were queried
-    verify(mockReader1).query(any(), any(), any(), any());
-    verify(mockReader2).query(any(), any(), any(), any());
+    verify(mockReader1).query(any(), any(), any(), any(), any());
+    verify(mockReader2).query(any(), any(), any(), any(), any());
   }
 
   /**
@@ -1950,10 +2080,10 @@ public class MultiLuceneSearchIndexReaderTest {
     LuceneSearchIndexReader mockReader1 = mock(LuceneSearchIndexReader.class);
     LuceneSearchIndexReader mockReader2 = mock(LuceneSearchIndexReader.class);
 
-    Mockito.when(mockReader1.query(any(), any(), any(), any())).thenThrow(originalException);
+    Mockito.when(mockReader1.query(any(), any(), any(), any(), any())).thenThrow(originalException);
     SearchProducerAndMetaResults mockResult =
         new SearchProducerAndMetaResults(mock(BatchProducer.class), MetaResults.EMPTY);
-    Mockito.when(mockReader2.query(any(), any(), any(), any())).thenReturn(mockResult);
+    Mockito.when(mockReader2.query(any(), any(), any(), any(), any())).thenReturn(mockResult);
 
     MultiLuceneSearchIndexReader multiReader =
         new MultiLuceneSearchIndexReader(
@@ -1967,6 +2097,7 @@ public class MultiLuceneSearchIndexReaderTest {
             () ->
                 multiReader.query(
                     QUERY_DEFINITION,
+                    QueryExecutionContext.empty(),
                     QueryCursorOptions.empty(),
                     BatchSizeStrategySelector.forQuery(
                         QUERY_DEFINITION, QueryCursorOptions.empty()),
@@ -1979,6 +2110,143 @@ public class MultiLuceneSearchIndexReaderTest {
   // ============================================================================
 
   /**
+   * A timeout on one partition must reach the command handler as the user-facing exception, not as
+   * a RuntimeException wrapped around it.
+   */
+  @Test
+  public void query_concurrentPartitionDeadlineExceeded_propagatesDeadlineExceeded()
+      throws Exception {
+    DeadlineExceededException originalException = new DeadlineExceededException();
+    LuceneSearchIndexReader failingReader = mock(LuceneSearchIndexReader.class);
+    LuceneSearchIndexReader succeedingReader = mock(LuceneSearchIndexReader.class);
+    Mockito.when(failingReader.query(any(), any(), any(), any(), any()))
+        .thenThrow(originalException);
+    Mockito.when(succeedingReader.query(any(), any(), any(), any(), any()))
+        .thenReturn(new SearchProducerAndMetaResults(mock(BatchProducer.class), MetaResults.EMPTY));
+
+    MultiLuceneSearchIndexReader multiReader =
+        new MultiLuceneSearchIndexReader(
+            List.of(failingReader, succeedingReader),
+            drillSidewaysEnabledRegistry(),
+            Optional.of(this.concurrentSearchExecutor));
+
+    DeadlineExceededException thrown =
+        Assert.assertThrows(
+            DeadlineExceededException.class,
+            () -> queryMultiReader(multiReader, QueryOptimizationFlags.DEFAULT_OPTIONS));
+
+    Assert.assertSame(originalException, thrown);
+  }
+
+  @Test
+  public void intermediateQuery_concurrentPartitionDeadlineExceeded_propagatesDeadlineExceeded()
+      throws Exception {
+    DeadlineExceededException originalException = new DeadlineExceededException();
+    LuceneSearchIndexReader failingReader = mock(LuceneSearchIndexReader.class);
+    LuceneSearchIndexReader succeedingReader = mock(LuceneSearchIndexReader.class);
+    Mockito.when(failingReader.intermediateQuery(any(), any(), any(), any(), any()))
+        .thenThrow(originalException);
+    Mockito.when(succeedingReader.intermediateQuery(any(), any(), any(), any(), any()))
+        .thenReturn(
+            new SearchProducerAndMetaProducer(
+                mock(BatchProducer.class), mock(CountMetaBatchProducer.class)));
+
+    MultiLuceneSearchIndexReader multiReader =
+        new MultiLuceneSearchIndexReader(
+            List.of(failingReader, succeedingReader),
+            drillSidewaysEnabledRegistry(),
+            Optional.of(this.concurrentSearchExecutor));
+
+    DeadlineExceededException thrown =
+        Assert.assertThrows(
+            DeadlineExceededException.class,
+            () ->
+                multiReader.intermediateQuery(
+                    QUERY_DEFINITION,
+                    QueryExecutionContext.empty(),
+                    QueryCursorOptions.empty(),
+                    BatchSizeStrategySelector.forQuery(
+                        QUERY_DEFINITION, QueryCursorOptions.empty()),
+                    QueryOptimizationFlags.DEFAULT_OPTIONS));
+
+    Assert.assertSame(originalException, thrown);
+  }
+
+  @Test
+  public void query_expiredDeadlineWithConcurrentPartitions_queriesNoPartition() throws Exception {
+    LuceneSearchIndexReader firstReader = mock(LuceneSearchIndexReader.class);
+    LuceneSearchIndexReader secondReader = mock(LuceneSearchIndexReader.class);
+    MultiLuceneSearchIndexReader multiReader =
+        new MultiLuceneSearchIndexReader(
+            List.of(firstReader, secondReader),
+            drillSidewaysEnabledRegistry(),
+            Optional.of(this.concurrentSearchExecutor));
+
+    Assert.assertThrows(
+        DeadlineExceededException.class,
+        () -> queryMultiReaderWithDeadline(multiReader, System.currentTimeMillis() - 1));
+
+    verify(firstReader, never()).query(any(), any(), any(), any(), any());
+    verify(secondReader, never()).query(any(), any(), any(), any(), any());
+  }
+
+  @Test
+  public void query_expiredDeadlineWithSequentialPartitions_queriesNoPartition() throws Exception {
+    LuceneSearchIndexReader firstReader = mock(LuceneSearchIndexReader.class);
+    LuceneSearchIndexReader secondReader = mock(LuceneSearchIndexReader.class);
+    MultiLuceneSearchIndexReader multiReader =
+        new MultiLuceneSearchIndexReader(
+            List.of(firstReader, secondReader), drillSidewaysEnabledRegistry(), Optional.empty());
+
+    Assert.assertThrows(
+        DeadlineExceededException.class,
+        () -> queryMultiReaderWithDeadline(multiReader, System.currentTimeMillis() - 1));
+
+    verify(firstReader, never()).query(any(), any(), any(), any(), any());
+    verify(secondReader, never()).query(any(), any(), any(), any(), any());
+  }
+
+  @Test
+  public void query_deadlinePassesBetweenSequentialPartitions_skipsRemainingPartitions()
+      throws Exception {
+    long deadline = 1_000;
+    var clock = new AtomicLong(deadline - 1);
+    BatchProducer firstProducer = mock(BatchProducer.class);
+    LuceneSearchIndexReader firstReader = mock(LuceneSearchIndexReader.class);
+    LuceneSearchIndexReader secondReader = mock(LuceneSearchIndexReader.class);
+    Mockito.when(firstReader.query(any(), any(), any(), any(), any()))
+        .thenAnswer(
+            invocation -> {
+              // The deadline passes while the first partition runs.
+              clock.set(deadline);
+              return new SearchProducerAndMetaResults(firstProducer, MetaResults.EMPTY);
+            });
+    MultiLuceneSearchIndexReader multiReader =
+        new MultiLuceneSearchIndexReader(
+            List.of(firstReader, secondReader),
+            drillSidewaysEnabledRegistry(),
+            Optional.empty(),
+            clock::get);
+
+    Assert.assertThrows(
+        DeadlineExceededException.class, () -> queryMultiReaderWithDeadline(multiReader, deadline));
+
+    verify(secondReader, never()).query(any(), any(), any(), any(), any());
+    verify(firstProducer).close();
+  }
+
+  private static SearchProducerAndMetaResults queryMultiReaderWithDeadline(
+      MultiLuceneSearchIndexReader multiReader, long deadlineTimestampMs)
+      throws IOException, InvalidQueryException, InterruptedException {
+    return multiReader.query(
+        QUERY_DEFINITION,
+        QueryExecutionContext.withDeadline(Optional.of(deadlineTimestampMs)),
+        QueryCursorOptions.empty(),
+        BatchSizeStrategySelector.forQuery(QUERY_DEFINITION, QueryCursorOptions.empty()),
+        QueryOptimizationFlags.DEFAULT_OPTIONS);
+  }
+
+  /**
    * Tests that IOException thrown by a partition reader is correctly propagated through the
    * sequential query path (when no executor is provided).
    */
@@ -1988,8 +2256,8 @@ public class MultiLuceneSearchIndexReaderTest {
     LuceneSearchIndexReader mockReader1 = mock(LuceneSearchIndexReader.class);
     LuceneSearchIndexReader mockReader2 = mock(LuceneSearchIndexReader.class);
 
-    Mockito.when(mockReader1.query(any(), any(), any(), any())).thenThrow(originalException);
-    Mockito.when(mockReader2.query(any(), any(), any(), any()))
+    Mockito.when(mockReader1.query(any(), any(), any(), any(), any())).thenThrow(originalException);
+    Mockito.when(mockReader2.query(any(), any(), any(), any(), any()))
         .thenReturn(new SearchProducerAndMetaResults(mock(BatchProducer.class), MetaResults.EMPTY));
 
     // Pass Optional.empty() for executor to get sequential processing
@@ -2006,6 +2274,7 @@ public class MultiLuceneSearchIndexReaderTest {
             () ->
                 multiReader.query(
                     QUERY_DEFINITION,
+                    QueryExecutionContext.empty(),
                     QueryCursorOptions.empty(),
                     batchSizeStrategy,
                     QueryOptimizationFlags.DEFAULT_OPTIONS));
@@ -2023,8 +2292,8 @@ public class MultiLuceneSearchIndexReaderTest {
     LuceneSearchIndexReader mockReader1 = mock(LuceneSearchIndexReader.class);
     LuceneSearchIndexReader mockReader2 = mock(LuceneSearchIndexReader.class);
 
-    Mockito.when(mockReader1.query(any(), any(), any(), any())).thenThrow(originalException);
-    Mockito.when(mockReader2.query(any(), any(), any(), any()))
+    Mockito.when(mockReader1.query(any(), any(), any(), any(), any())).thenThrow(originalException);
+    Mockito.when(mockReader2.query(any(), any(), any(), any(), any()))
         .thenReturn(new SearchProducerAndMetaResults(mock(BatchProducer.class), MetaResults.EMPTY));
 
     MultiLuceneSearchIndexReader multiReader =
@@ -2040,6 +2309,7 @@ public class MultiLuceneSearchIndexReaderTest {
             () ->
                 multiReader.query(
                     QUERY_DEFINITION,
+                    QueryExecutionContext.empty(),
                     QueryCursorOptions.empty(),
                     batchSizeStrategy,
                     QueryOptimizationFlags.DEFAULT_OPTIONS));
@@ -2057,8 +2327,8 @@ public class MultiLuceneSearchIndexReaderTest {
     LuceneSearchIndexReader mockReader1 = mock(LuceneSearchIndexReader.class);
     LuceneSearchIndexReader mockReader2 = mock(LuceneSearchIndexReader.class);
 
-    Mockito.when(mockReader1.query(any(), any(), any(), any())).thenThrow(originalException);
-    Mockito.when(mockReader2.query(any(), any(), any(), any()))
+    Mockito.when(mockReader1.query(any(), any(), any(), any(), any())).thenThrow(originalException);
+    Mockito.when(mockReader2.query(any(), any(), any(), any(), any()))
         .thenReturn(new SearchProducerAndMetaResults(mock(BatchProducer.class), MetaResults.EMPTY));
 
     MultiLuceneSearchIndexReader multiReader =
@@ -2074,6 +2344,7 @@ public class MultiLuceneSearchIndexReaderTest {
             () ->
                 multiReader.query(
                     QUERY_DEFINITION,
+                    QueryExecutionContext.empty(),
                     QueryCursorOptions.empty(),
                     batchSizeStrategy,
                     QueryOptimizationFlags.DEFAULT_OPTIONS));
@@ -2092,8 +2363,8 @@ public class MultiLuceneSearchIndexReaderTest {
     LuceneSearchIndexReader mockReader1 = mock(LuceneSearchIndexReader.class);
     LuceneSearchIndexReader mockReader2 = mock(LuceneSearchIndexReader.class);
 
-    Mockito.when(mockReader1.query(any(), any(), any(), any())).thenThrow(originalException);
-    Mockito.when(mockReader2.query(any(), any(), any(), any()))
+    Mockito.when(mockReader1.query(any(), any(), any(), any(), any())).thenThrow(originalException);
+    Mockito.when(mockReader2.query(any(), any(), any(), any(), any()))
         .thenReturn(new SearchProducerAndMetaResults(mock(BatchProducer.class), MetaResults.EMPTY));
 
     MultiLuceneSearchIndexReader multiReader =
@@ -2109,6 +2380,7 @@ public class MultiLuceneSearchIndexReaderTest {
             () ->
                 multiReader.query(
                     QUERY_DEFINITION,
+                    QueryExecutionContext.empty(),
                     QueryCursorOptions.empty(),
                     batchSizeStrategy,
                     QueryOptimizationFlags.DEFAULT_OPTIONS));

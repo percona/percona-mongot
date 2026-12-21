@@ -54,7 +54,7 @@ maven.install(
         "org.slf4j:slf4j-api:2.0.17",
         "org.slf4j:jul-to-slf4j:2.0.17",
         "com.github.ben-manes.caffeine:caffeine:3.2.2",
-        "commons-codec:commons-codec:1.19.0",
+        "commons-codec:commons-codec:1.23.0",
         "commons-io:commons-io:2.20.0",
         "info.picocli:picocli:4.7.7",
         "net.jodah:failsafe:2.4.4",
@@ -114,6 +114,9 @@ maven.install(
         "com.google.code.gson:gson:2.13.2",
         # Force plexus-utils version to 4.0.3 to address CVE-2025-67030
         "org.codehaus.plexus:plexus-utils:4.0.3",
+        # Force json-smart to 2.6.1 to address CVE-2026-113602 (strict-mode trailing-data
+        # check bypass via 0x1A). Pulled transitively via azure-identity's nimbus SDKs.
+        "net.minidev:json-smart:2.6.1",
         # Force httpcore5 / httpcore5-h2 to 5.4.3 to address CVE-2026-54428 (unbounded
         # HPackDecoder header allocation). Pulled transitively via docker-java's
         # httpclient5; keep both core5 artifacts aligned.
@@ -137,6 +140,14 @@ maven.install(
         # exhaust resources). Pulled transitively via azure-core / reactor-netty; keep
         # aligned with the reactor-test version below.
         "io.projectreactor:reactor-core:3.8.7",
+        # Force ASM to 9.11 to address CVE-2026-110257 (unbounded allocation in
+        # ClassReader.readBootstrapMethodsAttribute). Pulled transitively via spotbugs,
+        # truth, accessors-smart and lucene-expressions; keep all ASM artifacts aligned.
+        "org.ow2.asm:asm:9.11",
+        "org.ow2.asm:asm-analysis:9.11",
+        "org.ow2.asm:asm-commons:9.11",
+        "org.ow2.asm:asm-tree:9.11",
+        "org.ow2.asm:asm-util:9.11",
         # OSHI 7.x switched to jna-platform-jpms, removing the transitive driver for jna-platform;
         # pin explicitly to hold the pre-existing version
         "net.java.dev.jna:jna-platform:5.17.0",
@@ -216,6 +227,12 @@ maven.install(
         ("org.hamcrest", "hamcrest-core", "3.0"),
         ("junit", "junit", "4.13.2"),
         ("org.mockito", "mockito-subclass", "5.18.0"),
+        # mockito-core is transitive via mockito-subclass; tag it testonly so
+        # its objenesis dependency (also testonly) is allowed.
+        ("org.mockito", "mockito-core", "5.18.0"),
+        # Force objenesis (transitive via mockito-core) to 3.6 to address
+        # CVE-2026-116486 / GHSA-743r-26gf-97ff
+        ("org.objenesis", "objenesis", "3.6"),
         ("com.google.truth", "truth", "1.4.5"),
         ("com.googlecode.json-simple", "json-simple", "1.1.1"),
         ("com.puppycrawl.tools", "checkstyle", "12.3.0"),

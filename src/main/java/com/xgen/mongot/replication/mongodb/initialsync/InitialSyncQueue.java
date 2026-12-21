@@ -474,7 +474,7 @@ public class InitialSyncQueue {
     // Callers must drop such a token (and clear the index) before resuming; see
     // ReplicationIndexManager#enqueueInitialSyncResume.
     checkState(
-        isNaturalOrderScanSupported || !resumeInfo.isBufferlessNaturalOrderInitialSyncResumeInfo(),
+        isNaturalOrderScanSupported || !resumeInfo.hasNodeLocalResumePosition(),
         "cannot resume from a natural-order scan token when natural-order scan is not supported");
     return doEnqueue(
         documentIndexer,
@@ -517,7 +517,7 @@ public class InitialSyncQueue {
 
       if (this.initialSyncPauseState.isPaused(indexDefinition.getIndexId())) {
         throw InitialSyncException.createResumableTransient(
-            new PauseInitialSyncException("Initial sync for index is paused"));
+            PauseInitialSyncException.forIndex(indexDefinition.getIndexId()));
       }
 
       checkState(
@@ -867,7 +867,7 @@ public class InitialSyncQueue {
                   .getOnCompleteFuture()
                   .completeExceptionally(
                       InitialSyncException.createResumableTransient(
-                          new PauseInitialSyncException("Initial sync for index is paused")));
+                          PauseInitialSyncException.forIndex(generationId.indexId)));
               continue;
             }
 
@@ -1052,7 +1052,8 @@ public class InitialSyncQueue {
                 InitialSyncQueue.this.initialSyncConfig.parallelScanMaxConcurrentBatches(),
                 InitialSyncQueue.this.initialSyncGate,
                 InitialSyncQueue.this.autoEmbeddingMaterializedViewConfig,
-                InitialSyncQueue.this.featureFlags);
+                InitialSyncQueue.this.featureFlags,
+                InitialSyncQueue.this.initialSyncPauseState);
 
         InitialSyncManager syncManager =
             this.initialSyncManagerFactory.create(
