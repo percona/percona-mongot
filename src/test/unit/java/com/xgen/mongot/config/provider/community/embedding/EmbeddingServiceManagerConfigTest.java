@@ -10,6 +10,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EmbeddingProvider;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EntraIdCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.HuggingFaceEmbeddingCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.HuggingFaceModelConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.OpenAiEmbeddingCredentials;
@@ -277,12 +278,16 @@ public class EmbeddingServiceManagerConfigTest {
     }
   }
 
+  private static String shippedHuggingFaceExample() throws Exception {
+    return shippedExample("  # - modelName: bge-small-en-v1.5");
+  }
+
   /**
-   * Uncomments the shipped catalog's Hugging Face example, so this test can't drift from the
+   * Uncomments one of the shipped catalog's commented examples, so tests can't drift from the
    * template users copy. The block starts at its {@code # - modelName:} line and runs while lines
    * stay commented.
    */
-  private static String shippedHuggingFaceExample() throws Exception {
+  private static String shippedExample(String firstLine) throws Exception {
     String catalog;
     try (InputStream in =
         EmbeddingServiceManagerConfigTest.class
@@ -292,8 +297,8 @@ public class EmbeddingServiceManagerConfigTest {
       catalog = new String(in.readAllBytes(), StandardCharsets.UTF_8);
     }
     List<String> lines = List.of(catalog.split("\n"));
-    int start = lines.indexOf("  # - modelName: bge-small-en-v1.5");
-    assertTrue("Hugging Face example block not found in the shipped catalog", start >= 0);
+    int start = lines.indexOf(firstLine);
+    assertTrue("Example block not found in the shipped catalog: " + firstLine, start >= 0);
     List<String> block = new ArrayList<>();
     for (String line : lines.subList(start, lines.size())) {
       if (!line.startsWith("  # ")) {
@@ -313,6 +318,52 @@ public class EmbeddingServiceManagerConfigTest {
     } finally {
       Files.deleteIfExists(catalogFile);
     }
+  }
+
+  @Test
+  public void loadEmbeddingServiceConfig_azureAiFoundryShippedExample_parsesEntraId()
+      throws Exception {
+    String catalog =
+        shippedExample("  # - modelName: text-embedding-3-large")
+            .replace("<your-tenant-id>", "contoso.onmicrosoft.com")
+            .replace("<your-app-client-id>", "00000000-0000-0000-0000-000000000001");
+
+    Optional<EmbeddingServiceManagerConfig> result = loadCatalog(catalog);
+
+    assertTrue("Expected the Azure AI Foundry catalog example to load", result.isPresent());
+    assertEquals(1, result.get().configs().size());
+    EmbeddingServiceConfig foundry = result.get().configs().get(0);
+    assertEquals(EmbeddingProvider.OPENAI_COMPATIBLE, foundry.embeddingProvider);
+    assertEquals(
+        Optional.of("https://my-resource.openai.azure.com/openai/v1/embeddings"),
+        foundry.embeddingConfig.providerEndpoint);
+    OpenAiEmbeddingCredentials creds =
+        (OpenAiEmbeddingCredentials) foundry.embeddingConfig.credentialsBase;
+    assertEquals(Optional.empty(), creds.apiKey);
+    EntraIdCredentials entraId = creds.entraId.orElseThrow();
+    assertEquals(EntraIdCredentials.Type.CLIENT_SECRET, entraId.type());
+    assertEquals(Optional.of("/etc/mongot/entra-client-secret"), entraId.clientSecretFile());
+    assertEquals(EntraIdCredentials.DEFAULT_SCOPE, entraId.scope());
+  }
+
+  @Test
+  public void loadEmbeddingServiceConfig_cohereShippedExample_parsesInputTypes() throws Exception {
+    String catalog = shippedExample("  # - modelName: embed-v-4-0");
+
+    Optional<EmbeddingServiceManagerConfig> result = loadCatalog(catalog);
+
+    assertTrue("Expected the Cohere catalog example to load", result.isPresent());
+    assertEquals(1, result.get().configs().size());
+    EmbeddingServiceConfig cohere = result.get().configs().get(0);
+    assertEquals("embed-v-4-0", cohere.modelName);
+    OpenAiModelConfig modelConfig = (OpenAiModelConfig) cohere.embeddingConfig.modelConfigBase;
+    assertEquals(1024, modelConfig.getOutputDimensions());
+    assertEquals(
+        Optional.of("query"),
+        modelConfig.inputTypeForTier(EmbeddingServiceConfig.ServiceTier.QUERY));
+    assertEquals(
+        Optional.of("document"),
+        modelConfig.inputTypeForTier(EmbeddingServiceConfig.ServiceTier.COLLECTION_SCAN));
   }
 
   @Test

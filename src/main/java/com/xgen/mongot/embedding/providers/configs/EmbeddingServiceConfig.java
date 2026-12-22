@@ -18,6 +18,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import org.bson.BsonDocument;
 
 public class EmbeddingServiceConfig implements DocumentEncodable {
@@ -854,6 +855,10 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
     // separator is part of the value.
     public final Optional<String> queryPrefix;
     public final Optional<String> documentPrefix;
+    // sent as the `input_type` request field for query vs document inputs, only when set. models
+    // with asymmetric embeddings use it, e.g. Cohere on Azure AI Foundry: "query" / "document".
+    public final Optional<String> queryInputType;
+    public final Optional<String> documentInputType;
 
     public OpenAiModelConfig(
         Optional<Integer> outputDimensions,
@@ -887,6 +892,28 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
         Optional<Boolean> forwardDimensions,
         Optional<String> queryPrefix,
         Optional<String> documentPrefix) {
+      this(
+          outputDimensions,
+          batchSize,
+          batchTokenLimit,
+          quantization,
+          forwardDimensions,
+          queryPrefix,
+          documentPrefix,
+          Optional.empty(),
+          Optional.empty());
+    }
+
+    public OpenAiModelConfig(
+        Optional<Integer> outputDimensions,
+        Optional<Integer> batchSize,
+        Optional<Integer> batchTokenLimit,
+        Optional<VectorAutoEmbedQuantization> quantization,
+        Optional<Boolean> forwardDimensions,
+        Optional<String> queryPrefix,
+        Optional<String> documentPrefix,
+        Optional<String> queryInputType,
+        Optional<String> documentInputType) {
       this.outputDimensions = outputDimensions;
       this.batchSize = batchSize;
       this.batchTokenLimit = batchTokenLimit;
@@ -894,6 +921,8 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
       this.forwardDimensions = forwardDimensions;
       this.queryPrefix = queryPrefix;
       this.documentPrefix = documentPrefix;
+      this.queryInputType = queryInputType;
+      this.documentInputType = documentInputType;
     }
 
     @Override
@@ -914,6 +943,11 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
     public String inputPrefixForTier(ServiceTier tier) {
       Optional<String> prefix = tier == ServiceTier.QUERY ? this.queryPrefix : this.documentPrefix;
       return prefix.orElse("");
+    }
+
+    /** queryInputType for the query tier, documentInputType for the indexing tiers. */
+    public Optional<String> inputTypeForTier(ServiceTier tier) {
+      return tier == ServiceTier.QUERY ? this.queryInputType : this.documentInputType;
     }
 
     @Override
@@ -957,6 +991,10 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
           Field.builder("queryPrefix").stringField().optional().noDefault();
       static final Field.Optional<String> DOCUMENT_PREFIX =
           Field.builder("documentPrefix").stringField().optional().noDefault();
+      static final Field.Optional<String> QUERY_INPUT_TYPE =
+          Field.builder("queryInputType").stringField().mustNotBeBlank().optional().noDefault();
+      static final Field.Optional<String> DOCUMENT_INPUT_TYPE =
+          Field.builder("documentInputType").stringField().mustNotBeBlank().optional().noDefault();
     }
 
     @Override
@@ -971,6 +1009,8 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
           .field(Fields.FORWARD_DIMENSIONS, this.forwardDimensions)
           .field(Fields.QUERY_PREFIX, this.queryPrefix)
           .field(Fields.DOCUMENT_PREFIX, this.documentPrefix)
+          .field(Fields.QUERY_INPUT_TYPE, this.queryInputType)
+          .field(Fields.DOCUMENT_INPUT_TYPE, this.documentInputType)
           .build();
     }
 
@@ -982,7 +1022,9 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
           parseQuantization(parser),
           parser.getField(Fields.FORWARD_DIMENSIONS).unwrap(),
           parser.getField(Fields.QUERY_PREFIX).unwrap(),
-          parser.getField(Fields.DOCUMENT_PREFIX).unwrap());
+          parser.getField(Fields.DOCUMENT_PREFIX).unwrap(),
+          parser.getField(Fields.QUERY_INPUT_TYPE).unwrap(),
+          parser.getField(Fields.DOCUMENT_INPUT_TYPE).unwrap());
     }
 
     static Optional<VectorAutoEmbedQuantization> parseQuantization(DocumentParser parser)
@@ -1015,7 +1057,10 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
           && Objects.equals(
               this.forwardDimensions.orElse(null), that.forwardDimensions.orElse(null))
           && Objects.equals(this.queryPrefix.orElse(null), that.queryPrefix.orElse(null))
-          && Objects.equals(this.documentPrefix.orElse(null), that.documentPrefix.orElse(null));
+          && Objects.equals(this.documentPrefix.orElse(null), that.documentPrefix.orElse(null))
+          && Objects.equals(this.queryInputType.orElse(null), that.queryInputType.orElse(null))
+          && Objects.equals(
+              this.documentInputType.orElse(null), that.documentInputType.orElse(null));
     }
 
     @Override
@@ -1027,7 +1072,9 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
           this.quantization.orElse(null),
           this.forwardDimensions.orElse(null),
           this.queryPrefix.orElse(null),
-          this.documentPrefix.orElse(null));
+          this.documentPrefix.orElse(null),
+          this.queryInputType.orElse(null),
+          this.documentInputType.orElse(null));
     }
   }
 
@@ -1297,21 +1344,38 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
   public static class OpenAiEmbeddingCredentials implements EmbeddingCredentials {
     public final Optional<String> apiKey;
     public final Optional<String> authHeaderName;
+    // Microsoft Entra ID token auth (Azure AI Foundry); mutually exclusive with apiKey.
+    public final Optional<EntraIdCredentials> entraId;
 
     public OpenAiEmbeddingCredentials(Optional<String> apiKey) {
       this(apiKey, Optional.empty());
     }
 
     public OpenAiEmbeddingCredentials(Optional<String> apiKey, Optional<String> authHeaderName) {
+      this(apiKey, authHeaderName, Optional.empty());
+    }
+
+    public OpenAiEmbeddingCredentials(
+        Optional<String> apiKey,
+        Optional<String> authHeaderName,
+        Optional<EntraIdCredentials> entraId) {
+      Check.checkArg(
+          apiKey.isEmpty() || entraId.isEmpty(), "apiKey and entraId are mutually exclusive");
       this.apiKey = apiKey;
       this.authHeaderName = authHeaderName;
+      this.entraId = entraId;
     }
 
     public static OpenAiEmbeddingCredentials fromBson(DocumentParser parser)
         throws BsonParseException {
+      var apiKey = parser.getField(Fields.API_KEY);
+      var authHeaderName = parser.getField(Fields.AUTH_HEADER_NAME);
+      var entraId = parser.getField(Fields.ENTRA_ID);
+      parser.getGroup().atMostOneOf(apiKey, entraId);
+      // entraId always sends Authorization: Bearer, so a header name would be silently ignored
+      parser.getGroup().atMostOneOf(authHeaderName, entraId);
       return new OpenAiEmbeddingCredentials(
-          parser.getField(Fields.API_KEY).unwrap(),
-          parser.getField(Fields.AUTH_HEADER_NAME).unwrap());
+          apiKey.unwrap(), authHeaderName.unwrap(), entraId.unwrap());
     }
 
     @Override
@@ -1319,6 +1383,7 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
       return BsonDocumentBuilder.builder()
           .field(Fields.API_KEY, this.apiKey)
           .field(Fields.AUTH_HEADER_NAME, this.authHeaderName)
+          .field(Fields.ENTRA_ID, this.entraId)
           .build();
     }
 
@@ -1329,8 +1394,9 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
 
     @Override
     public EmbeddingCredentials copySanitized(String placeholder) {
+      // entraId holds only file paths and ids, never a secret, so it is kept as is.
       return new OpenAiEmbeddingCredentials(
-          this.apiKey.map(ignored -> placeholder), this.authHeaderName);
+          this.apiKey.map(ignored -> placeholder), this.authHeaderName, this.entraId);
     }
 
     @Override
@@ -1338,10 +1404,13 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
       // id for client-side rate limiting. the limiter map is per-model, so this never shares a
       // limiter across models. keyless engines get a fixed id, so that one model's tiers share a
       // bucket — fine, a local engine has one capacity.
+      String identity =
+          this.entraId
+              .map(EntraIdCredentials::identity)
+              .or(() -> this.apiKey)
+              .orElse("openai-compat-no-key");
       return UUID.nameUUIDFromBytes(
-              Hashing.sha256()
-                  .hashString(this.apiKey.orElse("openai-compat-no-key"), StandardCharsets.UTF_8)
-                  .asBytes())
+              Hashing.sha256().hashString(identity, StandardCharsets.UTF_8).asBytes())
           .toString();
     }
 
@@ -1351,6 +1420,13 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
       // default "Authorization" at the client; set "api-key" for Azure OpenAI
       static final Field.Optional<String> AUTH_HEADER_NAME =
           Field.builder("authHeaderName").stringField().optional().noDefault();
+      // unknown fields are rejected so a typo in the auth block fails at load, not at request time
+      static final Field.Optional<EntraIdCredentials> ENTRA_ID =
+          Field.builder("entraId")
+              .classField(EntraIdCredentials::fromBson)
+              .disallowUnknownFields()
+              .optional()
+              .noDefault();
     }
 
     @Override
@@ -1363,12 +1439,133 @@ public class EmbeddingServiceConfig implements DocumentEncodable {
       }
       OpenAiEmbeddingCredentials that = (OpenAiEmbeddingCredentials) o;
       return Objects.equals(this.apiKey.orElse(null), that.apiKey.orElse(null))
-          && Objects.equals(this.authHeaderName.orElse(null), that.authHeaderName.orElse(null));
+          && Objects.equals(this.authHeaderName.orElse(null), that.authHeaderName.orElse(null))
+          && Objects.equals(this.entraId.orElse(null), that.entraId.orElse(null));
     }
 
     @Override
     public int hashCode() {
-      return Objects.hash(this.apiKey.orElse(null), this.authHeaderName.orElse(null));
+      return Objects.hash(
+          this.apiKey.orElse(null), this.authHeaderName.orElse(null), this.entraId.orElse(null));
+    }
+  }
+
+  /**
+   * Microsoft Entra ID (OAuth2) settings for an {@link EmbeddingProvider#OPENAI_COMPATIBLE} model,
+   * used to reach Azure AI Foundry / Azure OpenAI resources that disable API keys. The client
+   * fetches a bearer token for {@link #scope} and sends it as {@code Authorization: Bearer}.
+   *
+   * <p>Holds no secret: the client secret and the federated token are read from files at token
+   * fetch time, so rotated files take effect without a restart.
+   */
+  public record EntraIdCredentials(
+      Type type,
+      Optional<String> tenantId,
+      Optional<String> clientId,
+      Optional<String> clientSecretFile,
+      Optional<String> federatedTokenFile,
+      String scope)
+      implements DocumentEncodable {
+
+    public static final String DEFAULT_SCOPE = "https://ai.azure.com/.default";
+
+    // a tenant is a GUID or a verified domain; it is placed in the token endpoint URL path
+    private static final Pattern TENANT_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9.-]*");
+
+    public enum Type {
+      /** Service principal with a client secret (client credentials grant). */
+      CLIENT_SECRET,
+      /** Azure managed identity via the instance metadata service (Azure VMs). */
+      MANAGED_IDENTITY,
+      /** AKS workload identity: a federated Kubernetes token exchanged for an Entra token. */
+      WORKLOAD_IDENTITY
+    }
+
+    static class Fields {
+      static final Field.Required<Type> TYPE =
+          Field.builder("type").enumField(Type.class).asCamelCase().required();
+      static final Field.Optional<String> TENANT_ID =
+          Field.builder("tenantId").stringField().mustNotBeBlank().optional().noDefault();
+      static final Field.Optional<String> CLIENT_ID =
+          Field.builder("clientId").stringField().mustNotBeBlank().optional().noDefault();
+      static final Field.Optional<String> CLIENT_SECRET_FILE =
+          Field.builder("clientSecretFile").stringField().mustNotBeBlank().optional().noDefault();
+      static final Field.Optional<String> FEDERATED_TOKEN_FILE =
+          Field.builder("federatedTokenFile").stringField().mustNotBeBlank().optional().noDefault();
+      static final Field.WithDefault<String> SCOPE =
+          Field.builder("scope")
+              .stringField()
+              .mustNotBeBlank()
+              .optional()
+              .withDefault(DEFAULT_SCOPE);
+    }
+
+    public static EntraIdCredentials fromBson(DocumentParser parser) throws BsonParseException {
+      Type type = parser.getField(Fields.TYPE).unwrap();
+      Optional<String> tenantId = parser.getField(Fields.TENANT_ID).unwrap();
+      Optional<String> clientId = parser.getField(Fields.CLIENT_ID).unwrap();
+      Optional<String> clientSecretFile = parser.getField(Fields.CLIENT_SECRET_FILE).unwrap();
+      Optional<String> federatedTokenFile = parser.getField(Fields.FEDERATED_TOKEN_FILE).unwrap();
+      String scope = parser.getField(Fields.SCOPE).unwrap();
+
+      Optional<String> error =
+          validate(type, tenantId, clientId, clientSecretFile, federatedTokenFile);
+      if (error.isPresent()) {
+        return parser.getContext().handleSemanticError(error.get());
+      }
+      return new EntraIdCredentials(
+          type, tenantId, clientId, clientSecretFile, federatedTokenFile, scope);
+    }
+
+    private static Optional<String> validate(
+        Type type,
+        Optional<String> tenantId,
+        Optional<String> clientId,
+        Optional<String> clientSecretFile,
+        Optional<String> federatedTokenFile) {
+      if (tenantId.isPresent() && !TENANT_ID.matcher(tenantId.get()).matches()) {
+        return Optional.of("entraId.tenantId must be a tenant GUID or domain name");
+      }
+      return switch (type) {
+        case CLIENT_SECRET ->
+            tenantId.isEmpty() || clientId.isEmpty() || clientSecretFile.isEmpty()
+                ? Optional.of(
+                    "entraId type clientSecret requires tenantId, clientId and clientSecretFile")
+                : federatedTokenFile.isPresent()
+                    ? Optional.of("entraId type clientSecret does not take federatedTokenFile")
+                    : Optional.empty();
+        case WORKLOAD_IDENTITY ->
+            tenantId.isEmpty() || clientId.isEmpty() || federatedTokenFile.isEmpty()
+                ? Optional.of(
+                    "entraId type workloadIdentity requires tenantId, clientId and"
+                        + " federatedTokenFile")
+                : clientSecretFile.isPresent()
+                    ? Optional.of("entraId type workloadIdentity does not take clientSecretFile")
+                    : Optional.empty();
+        case MANAGED_IDENTITY ->
+            tenantId.isPresent() || clientSecretFile.isPresent() || federatedTokenFile.isPresent()
+                ? Optional.of(
+                    "entraId type managedIdentity takes only clientId (for a user-assigned"
+                        + " identity) and scope")
+                : Optional.empty();
+      };
+    }
+
+    /** Stable, non-secret identity of the principal, for rate-limiter ids. */
+    String identity() {
+      return "entra|" + this.type + "|" + this.tenantId.orElse("") + "|" + this.clientId.orElse("");
+    }
+
+    @Override
+    public BsonDocument toBson() {
+      return BsonDocumentBuilder.builder()
+          .field(Fields.TYPE, this.type)
+          .field(Fields.TENANT_ID, this.tenantId)
+          .field(Fields.CLIENT_ID, this.clientId)
+          .field(Fields.CLIENT_SECRET_FILE, this.clientSecretFile)
+          .field(Fields.FEDERATED_TOKEN_FILE, this.federatedTokenFile)
+          .field(Fields.SCOPE, this.scope)
+          .build();
     }
   }
 

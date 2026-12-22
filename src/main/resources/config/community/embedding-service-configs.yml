@@ -171,6 +171,86 @@ configs:
   #       authHeaderName: api-key
 
   # ---------------------------------------------------------------------------
+  # Azure AI Foundry via the OPENAI_COMPATIBLE provider (commented example
+  # template). See docs/azure-ai-foundry-embeddings.md.
+  #
+  # Foundry resources (and Azure OpenAI resources) serve the OpenAI embedding
+  # models on the v1 route:
+  #   https://{resource}.openai.azure.com/openai/v1/embeddings
+  # ({resource}.services.ai.azure.com works too). Two rules for this route:
+  #
+  #   1. modelName MUST equal the Azure deployment name: it is sent as the
+  #      request's `model` field, which Azure uses to pick the deployment.
+  #   2. Do not add a dated ?api-version=... query parameter; v1 rejects it.
+  #
+  # Auth is either the resource's API key (credentials.apiKey; both the default
+  # Authorization: Bearer header and authHeaderName: api-key work), or Microsoft
+  # Entra ID via credentials.entraId, which is required when the resource has
+  # key auth disabled (disableLocalAuth). entraId cannot be combined with
+  # apiKey or authHeaderName. entraId types:
+  #
+  #   clientSecret      service principal: tenantId, clientId and
+  #                     clientSecretFile (a file readable only by its owner)
+  #   managedIdentity   managed identity of the Azure VM mongot runs on;
+  #                     clientId only for a user-assigned identity
+  #   workloadIdentity  AKS workload identity: tenantId, clientId and
+  #                     federatedTokenFile (the AZURE_FEDERATED_TOKEN_FILE path)
+  #
+  # scope defaults to https://ai.azure.com/.default. The identity needs the
+  # Cognitive Services User role on the resource. Secret and token files are
+  # re-read on every token refresh, so rotating them needs no restart.
+  #
+  # - modelName: text-embedding-3-large
+  #   embeddingProvider: OPENAI_COMPATIBLE
+  #   config:
+  #     providerEndpoint: https://my-resource.openai.azure.com/openai/v1/embeddings
+  #     modelConfig:
+  #       batchSize: 96
+  #       batchTokenLimit: 120000
+  #       outputDimensions: 3072
+  #       quantization: float
+  #       forwardDimensions: true
+  #     errorHandlingConfig:
+  #       maxRetries: 10
+  #       initialRetryWaitMs: 200
+  #       maxRetryWaitMs: 10000
+  #       jitter: 0.1
+  #     credentials:
+  #       entraId:
+  #         type: clientSecret
+  #         tenantId: <your-tenant-id>
+  #         clientId: <your-app-client-id>
+  #         clientSecretFile: /etc/mongot/entra-client-secret
+  #
+  # Cohere embed-v-4-0 deployed in the same resource uses the same v1 route.
+  # Cohere embeds search queries and documents differently: set
+  # queryInputType/documentInputType so mongot sends `input_type` (without it,
+  # Cohere treats queries as documents). outputDimensions must be 256, 512,
+  # 1024 or 1536. Deploy it with --sku-capacity 50 or more: capacity 1 allows
+  # only 1 request per minute. This example uses an API key; entraId works too.
+  #
+  # - modelName: embed-v-4-0
+  #   embeddingProvider: OPENAI_COMPATIBLE
+  #   config:
+  #     providerEndpoint: https://my-resource.openai.azure.com/openai/v1/embeddings
+  #     modelConfig:
+  #       batchSize: 96
+  #       batchTokenLimit: 120000
+  #       outputDimensions: 1024
+  #       quantization: float
+  #       forwardDimensions: true
+  #       queryInputType: query
+  #       documentInputType: document
+  #     errorHandlingConfig:
+  #       maxRetries: 10
+  #       initialRetryWaitMs: 200
+  #       maxRetryWaitMs: 10000
+  #       jitter: 0.1
+  #     credentials:
+  #       apiKey: <your-foundry-key>
+  #       authHeaderName: api-key
+
+  # ---------------------------------------------------------------------------
   # Hugging Face Inference API via the HUGGINGFACE_INFERENCE provider (commented
   # example template). See docs/huggingface-inference-embeddings.md.
   #

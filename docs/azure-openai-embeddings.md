@@ -70,8 +70,9 @@ engines and non-Matryoshka models, which reject the `dimensions` request field.
 
 ## modelName vs. Azure deployment name
 
-Azure resolves the model purely from the deployment name embedded in the
-`providerEndpoint` URL path — it ignores the wire `model` field entirely. This was
+On the per-deployment route used on this page, Azure resolves the model purely from the
+deployment name embedded in the `providerEndpoint` URL path — it ignores the wire
+`model` field entirely. This was
 confirmed against a real Azure OpenAI deployment: `text-embedding-3-small` was
 deployed under a deliberately different Azure deployment name (`my-embed-deploy`),
 then tested with two catalog entries against the same `providerEndpoint` — one with
@@ -86,6 +87,13 @@ meaningful to you; it does not need to match the Azure deployment name or the
 underlying model name. The only thing that must be correct is the deployment name in
 `providerEndpoint`'s URL path, since that's what Azure actually uses to select the
 model.
+
+This applies only to the per-deployment route
+(`/openai/deployments/{deployment}/embeddings?api-version=...`). On the newer v1 route
+(`/openai/v1/embeddings`), which Azure AI Foundry recommends, there is no deployment in
+the path: Azure selects the deployment from the `model` field, so `modelName` **must**
+equal the deployment name. See [azure-ai-foundry-embeddings.md](azure-ai-foundry-embeddings.md),
+which also covers Microsoft Entra ID authentication.
 
 ## Troubleshooting
 

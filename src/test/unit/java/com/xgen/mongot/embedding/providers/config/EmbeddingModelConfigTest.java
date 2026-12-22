@@ -8,6 +8,9 @@ import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EmbeddingCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.HuggingFaceEmbeddingCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.HuggingFaceModelConfig;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.OpenAiEmbeddingCredentials;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.OpenAiModelConfig;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.ServiceTier;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.VoyageEmbeddingCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.VoyageModelConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.WorkloadParams;
@@ -647,5 +650,63 @@ public class EmbeddingModelConfigTest {
         () ->
             VoyageModelConfig.fromBson(
                 BsonDocumentParser.fromRoot(root).allowUnknownFields(true).build()));
+  }
+
+  private static OpenAiModelConfig openAiModelConfig(
+      Optional<Integer> batchSize, Optional<String> queryInputType) {
+    return new OpenAiModelConfig(
+        Optional.of(1024),
+        batchSize,
+        Optional.empty(),
+        Optional.empty(),
+        Optional.of(true),
+        Optional.empty(),
+        Optional.empty(),
+        queryInputType,
+        queryInputType.isPresent() ? Optional.of("document") : Optional.empty());
+  }
+
+  private static EmbeddingModelConfig cohereModel(OpenAiModelConfig queryOverride) {
+    return EmbeddingModelConfig.create(
+        "embed-v-4-0",
+        EmbeddingServiceConfig.EmbeddingProvider.OPENAI_COMPATIBLE,
+        new EmbeddingServiceConfig.EmbeddingConfig(
+            Optional.empty(),
+            openAiModelConfig(Optional.of(96), Optional.of("query")),
+            BASE_ERROR_CONFIG,
+            new OpenAiEmbeddingCredentials(Optional.empty(), Optional.empty()),
+            Optional.of(
+                new WorkloadParams(
+                    Optional.of(queryOverride),
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.empty())),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            true,
+            Optional.of("https://example.openai.azure.com/openai/v1/embeddings"),
+            false,
+            Optional.empty()));
+  }
+
+  @Test
+  public void consolidateOpenAiModelConfig_overrideWithoutInputTypes_keepsBaseInputTypes() {
+    EmbeddingModelConfig result = cohereModel(openAiModelConfig(Optional.of(8), Optional.empty()));
+
+    OpenAiModelConfig query = (OpenAiModelConfig) result.query().modelConfig();
+    assertEquals(Optional.of(8), query.batchSize);
+    assertEquals(Optional.of("query"), query.inputTypeForTier(ServiceTier.QUERY));
+    assertEquals(Optional.of("document"), query.inputTypeForTier(ServiceTier.CHANGE_STREAM));
+  }
+
+  @Test
+  public void consolidateOpenAiModelConfig_overrideWithInputType_replacesBaseInputType() {
+    EmbeddingModelConfig result =
+        cohereModel(openAiModelConfig(Optional.empty(), Optional.of("search_query")));
+
+    OpenAiModelConfig query = (OpenAiModelConfig) result.query().modelConfig();
+    assertEquals(Optional.of(96), query.batchSize);
+    assertEquals(Optional.of("search_query"), query.inputTypeForTier(ServiceTier.QUERY));
   }
 }

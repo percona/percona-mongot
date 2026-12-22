@@ -9,6 +9,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.xgen.mongot.embedding.EmbeddingRequestContext;
 import com.xgen.mongot.embedding.VectorOrError;
@@ -33,15 +34,18 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
 import org.bson.BsonDocument;
+import org.bson.BsonString;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 
@@ -72,8 +76,20 @@ public class OpenAiCompatClientTest {
       Optional<String> apiKey,
       Optional<String> authHeaderName,
       EmbeddingServiceConfig.OpenAiModelConfig modelConfig) {
-    EmbeddingServiceConfig.OpenAiEmbeddingCredentials creds =
-        new EmbeddingServiceConfig.OpenAiEmbeddingCredentials(apiKey, authHeaderName);
+    return openAiModel(
+        new EmbeddingServiceConfig.OpenAiEmbeddingCredentials(apiKey, authHeaderName), modelConfig);
+  }
+
+  private static EmbeddingModelConfig openAiModel(
+      EmbeddingServiceConfig.OpenAiEmbeddingCredentials creds,
+      EmbeddingServiceConfig.OpenAiModelConfig modelConfig) {
+    return openAiModel(creds, modelConfig, Optional.of("http://localhost:11434/v1/embeddings"));
+  }
+
+  private static EmbeddingModelConfig openAiModel(
+      EmbeddingServiceConfig.OpenAiEmbeddingCredentials creds,
+      EmbeddingServiceConfig.OpenAiModelConfig modelConfig,
+      Optional<String> providerEndpoint) {
     EmbeddingServiceConfig.EmbeddingConfig config =
         new EmbeddingServiceConfig.EmbeddingConfig(
             Optional.empty(),
@@ -85,7 +101,7 @@ public class OpenAiCompatClientTest {
             Optional.empty(),
             Optional.empty(),
             true,
-            Optional.of("http://localhost:11434/v1/embeddings"),
+            providerEndpoint,
             false,
             Optional.empty());
     return EmbeddingModelConfig.create("bge-m3", EmbeddingProvider.OPENAI_COMPATIBLE, config);
@@ -410,6 +426,56 @@ public class OpenAiCompatClientTest {
     OpenAiCompatClient.injectHttpClient(plainClient, plainHttp);
     plainClient.embed(List.of("hello"), floatContext());
     assertFalse(requestBody(captureRequest(plainHttp)).contains("search_query"));
+  }
+
+  private static EmbeddingModelConfig cohereModel() {
+    return openAiModel(
+        Optional.empty(),
+        Optional.empty(),
+        new EmbeddingServiceConfig.OpenAiModelConfig(
+            Optional.empty(),
+            Optional.of(96),
+            Optional.of(120_000),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.of("query"),
+            Optional.of("document")));
+  }
+
+  private static BsonDocument sentBody(EmbeddingModelConfig model, ServiceTier tier)
+      throws Exception {
+    OpenAiCompatClient client = newClient(model, tier);
+    HttpClient http =
+        mockHttpClient(
+            200,
+            String.format(
+                "{\"data\":[{\"embedding\":\"%s\",\"index\":0}]}", base64Floats(1f, 2f, 3f)));
+    OpenAiCompatClient.injectHttpClient(client, http);
+    client.embed(List.of("hello"), floatContext());
+    return BsonDocument.parse(requestBody(captureRequest(http)));
+  }
+
+  @Test
+  public void embed_queryTierWithInputTypes_sendsQueryInputType() throws Exception {
+    BsonDocument body = sentBody(cohereModel(), ServiceTier.QUERY);
+
+    assertEquals(new BsonString("query"), body.get("input_type"));
+  }
+
+  @Test
+  public void embed_indexingTierWithInputTypes_sendsDocumentInputType() throws Exception {
+    BsonDocument body = sentBody(cohereModel(), ServiceTier.CHANGE_STREAM);
+
+    assertEquals(new BsonString("document"), body.get("input_type"));
+  }
+
+  @Test
+  public void embed_noInputTypes_omitsInputTypeField() throws Exception {
+    BsonDocument body = sentBody(openAiModel(Optional.empty()), ServiceTier.QUERY);
+
+    assertNull(body.get("input_type"));
   }
 
   @Test
@@ -923,6 +989,196 @@ public class OpenAiCompatClientTest {
     Field field = OpenAiCompatClient.class.getDeclaredField("lastConnectionFailureRenewalEpochMs");
     field.setAccessible(true);
     field.setLong(client, epochMs);
+  }
+
+  @Test
+  public void embed_entraIdAuth_sendsBearerTokenInsteadOfApiKeyHeader() throws Exception {
+    HttpClient embeddingHttpClient = mockHttpClientSequence(200);
+    OpenAiCompatClient client = entraIdClient(embeddingHttpClient, "entra-token-1");
+
+    List<VectorOrError> results = client.embed(List.of("hello"), floatContext());
+
+    assertEquals(Optional.empty(), results.get(0).errorMessage);
+    HttpRequest request = captureRequest(embeddingHttpClient);
+    assertEquals(
+        Optional.of("Bearer entra-token-1"), request.headers().firstValue("Authorization"));
+    // authHeaderName (api-key) is ignored in Entra ID mode
+    assertEquals(Optional.empty(), request.headers().firstValue("api-key"));
+  }
+
+  @Test
+  public void embed_entraId401_refreshesTokenAndRetriesOnce() throws Exception {
+    HttpClient embeddingHttpClient = mockHttpClientSequence(401, 200);
+    OpenAiCompatClient client = entraIdClient(embeddingHttpClient, "stale-token", "fresh-token");
+
+    List<VectorOrError> results = client.embed(List.of("hello"), floatContext());
+
+    assertEquals(Optional.empty(), results.get(0).errorMessage);
+    List<HttpRequest> requests = captureRequests(embeddingHttpClient, 2);
+    assertEquals(
+        Optional.of("Bearer stale-token"), requests.get(0).headers().firstValue("Authorization"));
+    assertEquals(
+        Optional.of("Bearer fresh-token"), requests.get(1).headers().firstValue("Authorization"));
+  }
+
+  @Test
+  public void embed_entraId401Twice_throwsNonTransientWithRoleHint() throws Exception {
+    HttpClient embeddingHttpClient = mockHttpClientSequence(401, 401);
+    OpenAiCompatClient client = entraIdClient(embeddingHttpClient, "token-1", "token-2");
+
+    EmbeddingProviderNonTransientException e =
+        org.junit.Assert.assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), floatContext()));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("Cognitive Services User"));
+    assertFalse(e.getMessage(), e.getMessage().contains("token-2"));
+    captureRequests(embeddingHttpClient, 2);
+  }
+
+  @Test
+  public void embed_entraId403_failsWithoutRetry() throws Exception {
+    HttpClient embeddingHttpClient = mockHttpClientSequence(403);
+    OpenAiCompatClient client = entraIdClient(embeddingHttpClient, "token-1");
+
+    org.junit.Assert.assertThrows(
+        EmbeddingProviderNonTransientException.class,
+        () -> client.embed(List.of("hello"), floatContext()));
+
+    captureRequests(embeddingHttpClient, 1);
+  }
+
+  @Test
+  public void embed_entraId400EchoingBareToken_redactsToken() throws Exception {
+    HttpClient embeddingHttpClient =
+        mockHttpClient(400, "{\"error\":\"bad request\",\"token\":\"entra-token-1\"}");
+    OpenAiCompatClient client = entraIdClient(embeddingHttpClient, "entra-token-1");
+
+    String message =
+        client.embed(List.of("hello"), floatContext()).get(0).errorMessage.orElseThrow();
+
+    assertTrue(message, message.contains("bad request"));
+    assertFalse(message, message.contains("entra-token-1"));
+  }
+
+  @Test
+  public void embed_entraIdHttpEndpoint_failsBeforeFetchingToken() throws Exception {
+    assertEntraIdEndpointRejected(
+        Optional.of("http://my-resource.openai.azure.com/openai/v1/embeddings"));
+  }
+
+  @Test
+  public void embed_entraIdWithoutEndpoint_failsBeforeFetchingToken() throws Exception {
+    assertEntraIdEndpointRejected(Optional.empty());
+  }
+
+  private static void assertEntraIdEndpointRejected(Optional<String> providerEndpoint)
+      throws Exception {
+    EmbeddingModelConfig model = entraIdModel(providerEndpoint);
+    HttpClient tokenHttpClient = mock(HttpClient.class);
+    HttpClient embeddingHttpClient = mock(HttpClient.class);
+    OpenAiCompatClient client = newClient(model);
+    OpenAiCompatClient.injectTokenProvider(
+        client,
+        new EntraTokenProvider(
+            ((EmbeddingServiceConfig.OpenAiEmbeddingCredentials) model.query().credentials())
+                .entraId.orElseThrow(),
+            tokenHttpClient,
+            System::currentTimeMillis));
+    OpenAiCompatClient.injectHttpClient(client, embeddingHttpClient);
+
+    EmbeddingProviderNonTransientException e =
+        org.junit.Assert.assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), floatContext()));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("https URL of the Azure resource"));
+    verifyNoInteractions(tokenHttpClient, embeddingHttpClient);
+  }
+
+  private static EmbeddingModelConfig entraIdModel() {
+    return entraIdModel(Optional.of("https://my-resource.openai.azure.com/openai/v1/embeddings"));
+  }
+
+  private static EmbeddingModelConfig entraIdModel(Optional<String> providerEndpoint) {
+    EmbeddingServiceConfig.EntraIdCredentials entraId =
+        new EmbeddingServiceConfig.EntraIdCredentials(
+            EmbeddingServiceConfig.EntraIdCredentials.Type.MANAGED_IDENTITY,
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            EmbeddingServiceConfig.EntraIdCredentials.DEFAULT_SCOPE);
+    return openAiModel(
+        new EmbeddingServiceConfig.OpenAiEmbeddingCredentials(
+            Optional.empty(), Optional.of("api-key"), Optional.of(entraId)),
+        new EmbeddingServiceConfig.OpenAiModelConfig(
+            Optional.empty(), Optional.of(96), Optional.of(120_000), Optional.empty()),
+        providerEndpoint);
+  }
+
+  /** Client whose token provider answers successive token fetches with the given tokens. */
+  private static OpenAiCompatClient entraIdClient(HttpClient embeddingHttpClient, String... tokens)
+      throws Exception {
+    HttpClient tokenHttpClient = mock(HttpClient.class);
+    Object[] responses =
+        Arrays.stream(tokens)
+            .map(
+                token -> {
+                  HttpResponse<String> response = mock(HttpResponse.class);
+                  doReturn(200).when(response).statusCode();
+                  doReturn("{\"access_token\":\"" + token + "\",\"expires_in\":3600}")
+                      .when(response)
+                      .body();
+                  return CompletableFuture.completedFuture(response);
+                })
+            .toArray();
+    doReturn(responses[0], Arrays.copyOfRange(responses, 1, responses.length))
+        .when(tokenHttpClient)
+        .sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
+    OpenAiCompatClient client = newClient(entraIdModel());
+    OpenAiCompatClient.injectTokenProvider(
+        client,
+        new EntraTokenProvider(
+            ((EmbeddingServiceConfig.OpenAiEmbeddingCredentials)
+                    entraIdModel().query().credentials())
+                .entraId.orElseThrow(),
+            tokenHttpClient,
+            System::currentTimeMillis));
+    OpenAiCompatClient.injectHttpClient(client, embeddingHttpClient);
+    return client;
+  }
+
+  /** Mock embedding HttpClient answering successive sends with the given statuses. */
+  private static HttpClient mockHttpClientSequence(int... statusCodes) throws Exception {
+    String okBody =
+        String.format("{\"data\":[{\"embedding\":\"%s\",\"index\":0}]}", base64Floats(1f, 2f, 3f));
+    Object[] responses =
+        Arrays.stream(statusCodes)
+            .mapToObj(
+                status -> {
+                  HttpResponse<String> response = mock(HttpResponse.class);
+                  doReturn(status).when(response).statusCode();
+                  doReturn(status == 200 ? okBody : "{\"error\":\"unauthorized\"}")
+                      .when(response)
+                      .body();
+                  return response;
+                })
+            .toArray();
+    HttpClient client = mock(HttpClient.class);
+    doReturn(responses[0], Arrays.copyOfRange(responses, 1, responses.length))
+        .when(client)
+        .send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
+    doReturn(true).when(client).awaitTermination(any(Duration.class));
+    return client;
+  }
+
+  private static List<HttpRequest> captureRequests(HttpClient httpClient, int count)
+      throws Exception {
+    ArgumentCaptor<HttpRequest> captor = ArgumentCaptor.forClass(HttpRequest.class);
+    org.mockito.Mockito.verify(httpClient, org.mockito.Mockito.times(count))
+        .send(captor.capture(), any(HttpResponse.BodyHandler.class));
+    return captor.getAllValues();
   }
 
   private static HttpRequest captureRequest(HttpClient httpClient) throws Exception {
