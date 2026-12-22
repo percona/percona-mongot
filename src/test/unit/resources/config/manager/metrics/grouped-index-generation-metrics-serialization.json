@@ -202,7 +202,8 @@
               },
               "collectorTypeCount": {
                 "facet": 0.0,
-                "aggregation": 0.0
+                "aggregation": 0.0,
+                "metrics": 0.0
               },
               "vectorQueryTypeCount": {
                 "exact": 0.0,
@@ -536,7 +537,8 @@
               },
               "collectorTypeCount": {
                 "facet": 0.0,
-                "aggregation": 0.0
+                "aggregation": 0.0,
+                "metrics": 0.0
               },
               "vectorQueryTypeCount": {
                 "exact": 0.0,
