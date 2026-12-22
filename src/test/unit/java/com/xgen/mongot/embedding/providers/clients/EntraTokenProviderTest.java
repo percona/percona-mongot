@@ -1,6 +1,7 @@
 package com.xgen.mongot.embedding.providers.clients;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -706,6 +707,47 @@ public class EntraTokenProviderTest {
 
     assertThat(results.stream().map(Future::resultNow).toList())
         .containsExactlyElementsIn(Collections.nCopies(8, "tok"));
+    sentRequests(client, 1);
+  }
+
+  @Test
+  public void getToken_concurrentCallersWithoutToken_shareOneFailedFetch() throws Exception {
+    HttpClient client = mock(HttpClient.class);
+    doAnswer(invocation -> new CompletableFuture<HttpResponse<String>>())
+        .when(client)
+        .sendAsync(any(HttpRequest.class), any());
+    EntraTokenProvider provider =
+        new EntraTokenProvider(
+            clientSecret(secretFile(SECRET, "rw-------")),
+            client,
+            this.clockMs::get,
+            Duration.ofMillis(500));
+
+    int callers = 8;
+    ExecutorService pool = Executors.newFixedThreadPool(callers);
+    long start = System.nanoTime();
+    List<Future<Long>> results;
+    try {
+      results =
+          pool.invokeAll(
+              Collections.<Callable<Long>>nCopies(
+                  callers,
+                  () -> {
+                    assertThrows(EmbeddingProviderTransientException.class, provider::getToken);
+                    return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                  }),
+              30,
+              TimeUnit.SECONDS);
+    } finally {
+      pool.shutdownNow();
+    }
+
+    // callers queued behind a fetch that timed out must get its failure, not run their own
+    // fetch one after another (8 x 500 ms here, 8 x 30 s with the real timeout)
+    List<Long> failedAtMs = results.stream().map(Future::resultNow).sorted().toList();
+    assertWithMessage("failure times, ms: %s", failedAtMs)
+        .that(failedAtMs.get(callers - 1))
+        .isLessThan(1500L);
     sentRequests(client, 1);
   }
 

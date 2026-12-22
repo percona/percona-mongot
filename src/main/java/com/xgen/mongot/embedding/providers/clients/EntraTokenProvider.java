@@ -25,6 +25,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
@@ -96,6 +97,12 @@ class EntraTokenProvider {
   /** Written only under {@link #fetchLock}. */
   private final AtomicReference<CachedToken> cached = new AtomicReference<>();
 
+  /** Fetches that ended with a token or a provider error. Written only under {@link #fetchLock}. */
+  private final AtomicLong fetchCount = new AtomicLong();
+
+  /** Error of the last fetch, null if it got a token. Written only under {@link #fetchLock}. */
+  private final AtomicReference<RuntimeException> lastFetchError = new AtomicReference<>();
+
   EntraTokenProvider(EntraIdCredentials credentials) {
     this(credentials, newHttpClient(credentials), System::currentTimeMillis);
   }
@@ -135,6 +142,7 @@ class EntraTokenProvider {
    */
   String getToken()
       throws EmbeddingProviderTransientException, EmbeddingProviderNonTransientException {
+    long fetchesSeen = this.fetchCount.get();
     @Nullable CachedToken current = this.cached.get();
     long now = this.clockMs.getAsLong();
     if (current != null && now < current.refreshAtEpochMs) {
@@ -150,7 +158,7 @@ class EntraTokenProvider {
       this.fetchLock.lock();
     }
     try {
-      return refresh();
+      return refresh(fetchesSeen);
     } finally {
       this.fetchLock.unlock();
     }
@@ -173,18 +181,28 @@ class EntraTokenProvider {
     }
   }
 
-  private String refresh() {
+  private String refresh(long fetchesSeen) {
     // a caller that waited for the lock may find the token already refreshed
     @Nullable CachedToken current = this.cached.get();
     long now = this.clockMs.getAsLong();
     if (current != null && now < current.refreshAtEpochMs) {
       return current.value;
     }
+    // or find that the fetch it waited for failed: take that error instead of fetching again,
+    // so callers queued behind a stalled endpoint wait for one timeout, not one each in turn
+    @Nullable RuntimeException fetchError = this.lastFetchError.get();
+    if (fetchError != null && this.fetchCount.get() != fetchesSeen) {
+      throw fetchError;
+    }
     try {
       CachedToken fetched = fetch(now);
       this.cached.set(fetched);
+      this.lastFetchError.set(null);
+      this.fetchCount.incrementAndGet();
       return fetched.value;
     } catch (EmbeddingProviderTransientException | EmbeddingProviderNonTransientException e) {
+      this.lastFetchError.set(e);
+      this.fetchCount.incrementAndGet();
       // a failed refresh must not discard a token that is still valid, even on a non-transient
       // error such as a secret file mid-rotation: keep serving it and try again shortly. The clock
       // is read again because the fetch may have used its whole timeout.
