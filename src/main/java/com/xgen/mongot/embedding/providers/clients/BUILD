@@ -35,7 +35,6 @@ java_library(
         "@maven//:software_amazon_awssdk_http_auth_aws",
         "@maven//:software_amazon_awssdk_http_auth_spi",
         "@maven//:software_amazon_awssdk_http_client_spi",
-        "@maven//:software_amazon_awssdk_identity_spi",
         "@maven//:software_amazon_awssdk_regions",
         "@maven//:software_amazon_awssdk_utils",
     ],

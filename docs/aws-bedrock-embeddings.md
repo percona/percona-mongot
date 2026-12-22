@@ -70,6 +70,10 @@ Exactly one of the three modes applies:
 | `apiKey` | An [Amazon Bedrock API key](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html), sent as `Authorization: Bearer <key>`. No SigV4. |
 | nothing (`{}` or no block) | SigV4 with the AWS default credential chain, resolved inside the mongot process. |
 
+A credential field that is present but blank (for example a template variable that came out
+empty) is rejected, and the whole catalog file fails to load. Leave the fields out to use the
+default chain; a blank value never falls back to it.
+
 The default credential chain looks, in this order, at:
 
 1. the `aws.accessKeyId` / `aws.secretAccessKey` JVM system properties;
@@ -96,7 +100,8 @@ Rotating static keys, or replacing a `sessionToken` that expired:
 
 - **Credentials file** (`~/.aws/credentials`, `~/.aws/config`): edit the file, no restart
   needed. The SDK reads it again on every credentials lookup, and mongot looks
-  credentials up for every batch.
+  credentials up for every batch. This holds for credentials only: a region taken from
+  `~/.aws/config` is kept until mongot restarts (see below).
 - **Environment variables**: the environment of a running process can't change, so
   update the service's environment and restart mongot.
 
@@ -116,8 +121,11 @@ as it lasts: indexing waits at its checkpoint and catches up afterwards, and the
 not marked failed. Watch the logs and the `embeddingBatchErrors` and
 `embeddingProviderErrors` metrics (see
 [Metrics](#metrics)) to notice such an outage. The flip side: if you take the
-credentials away from a running mongot, it keeps retrying until it is restarted. The
-region lookup behaves the same way.
+credentials away from a running mongot, it keeps retrying until it is restarted.
+
+The default-chain region is different: it is retried the same way until the first lookup
+succeeds, but then it is kept until mongot restarts, so changing `AWS_REGION` or the
+region in `~/.aws/config` takes a restart.
 
 ## Region
 
@@ -139,9 +147,11 @@ a region that doesn't exist, so it goes by the name:
   as it lasts and the index waits at its checkpoint. The one exception is `ap-east-1`,
   which has no Bedrock host at all; the error message says so, but the index keeps waiting
   rather than failing.
-- Any other name, such as a typo (`eu-centrl-1`), a region newer than the SDK, or a China
-  or ISO region (their hosts aren't under `amazonaws.com`; use `providerEndpoint`): retried
-  for 5 minutes, then the index fails with `Cannot resolve bedrock-runtime.… for Bedrock
+- Any other name, such as a typo (`eu-centrl-1`), a region newer than the SDK (the bundled
+  SDK 2.22.9 doesn't know `mx-central-1`, `ap-southeast-5` or `ap-southeast-7`, among
+  others), or a China or ISO region, or a European Sovereign Cloud region such as
+  `eusc-de-east-1` (their hosts may not be under `amazonaws.com`; use `providerEndpoint`):
+  retried for 5 minutes, then the index fails with `Cannot resolve bedrock-runtime.… for Bedrock
   model …: check that region … exists`. If the host has answered since mongot started,
   the failure is treated as an outage instead. That memory doesn't survive a restart, so a
   DNS outage longer than 5 minutes right after a restart fails indexes on such a region.
@@ -185,7 +195,7 @@ the catalog.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `modelName` | yes | The name `autoEmbed` index definitions reference (and the `canonicalModel` metrics tag). mongot lowercases it. |
-| `modelConfig.modelId` | no | Bedrock model id (`amazon.titan-embed-text-v2:0`) or its ARN. Defaults to `modelName`, which Bedrock does not know as an id, so set it. An id that names another Bedrock model (`amazon.titan-embed-text-v1`, `cohere.embed-…`, `amazon.nova-…`) is rejected when the catalog is loaded. |
+| `modelConfig.modelId` | no | Bedrock model id (`amazon.titan-embed-text-v2:0`) or its ARN. Defaults to `modelName`, which Bedrock does not know as an id, so set it. An id that names another Bedrock model (`amazon.titan-embed-text-v1`, `cohere.embed-…`, `amazon.nova-…`) is rejected when the catalog is loaded, and so is a `modelName` that names one when a workload has no `modelId` to use instead. |
 | `modelConfig.region` | no | AWS region name of the endpoint, e.g. `us-east-1`. Defaults to the AWS default region chain (see [Region](#region)). |
 | `modelConfig.outputDimensions` | no | Must be 256, 512 or 1024; any other value is rejected when the catalog is loaded. Defaults to 1024, Titan's own default. Only the default for an index that doesn't set `numDimensions`; an index that sets it gets that size. |
 | `modelConfig.batchSize` | no | Titan embeds one text per call, so mongot sends a batch as this many **concurrent** requests (default 8). Must be positive. Raise it for faster initial syncs if your Bedrock quota allows; lower it if you see throttling. |
@@ -271,7 +281,8 @@ auto-embedding provider.
 ## Custom endpoints
 
 Set `providerEndpoint` to send requests to a host other than the public regional
-endpoint. It must be a full `https://` (or `http://`) URL; a bare host name is rejected.
+endpoint. It must be a full `https://` (or `http://`) URL; a bare host name, or a URL with
+a query (`?…`), a fragment (`#…`) or user info (`user@host`), is rejected.
 mongot appends `/model/{modelId}/invoke` to it, keeping any port or path prefix:
 
 - **VPC interface endpoint** (AWS PrivateLink):
@@ -293,7 +304,7 @@ per batch. Several batches run in parallel (one per embedding thread), but mongo
 at most 64 requests in flight per model and workload, however large `batchSize` is. If
 the sync runs into `ThrottlingException`, mongot backs off and retries per
 `errorHandlingConfig`; lower `batchSize` or ask AWS for a quota increase if that happens
-constantly. `rpsPerProvider` and `advancedConfigs.autoEmbedding.embeddingProviderRpsLimit`
+constantly. `rpsPerProvider` and `advancedConfigs.autoEmbedding.materializedView.embeddingProviderRpsLimit`
 count batches, not individual Bedrock requests.
 
 A batch is retried as a whole: when one of its requests is throttled, the texts that did
@@ -305,7 +316,8 @@ bill) again. Under sustained throttling a smaller `batchSize` wastes less.
 | Symptom | Cause and fix |
 | --- | --- |
 | `modelId … is not supported: only Amazon Titan Text Embeddings V2 …` (catalog load) | `modelId` names another Bedrock model. Use `amazon.titan-embed-text-v2:0`. |
-| `No AWS credentials found for Bedrock model …` | The catalog entry has no credentials and the default chain found none. Attach an IAM role, export `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` for the mongot service, or set `credentials` in the catalog. The message lists why each source came up empty. Retried for 5 minutes before the index fails; retried indefinitely if credentials were found earlier (see [Credentials](#credentials)). |
+| `No AWS credentials found for Bedrock model …` | The catalog entry has no credentials and the default chain found none. Attach an IAM role, export `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` for the mongot service, or set `credentials` in the catalog. The message lists why each source came up empty. Retried for 5 minutes before the index fails (see [Credentials](#credentials)). |
+| `AWS credential lookup for Bedrock model … failed after it had worked` | The default chain found credentials earlier but can't refresh them now, e.g. instance metadata or the container credentials endpoint is down. Retried until it recovers; the index waits. |
 | `No AWS region configured for Bedrock model …` | Set `modelConfig.region`, or `AWS_REGION` in mongot's environment. Retried like the credentials lookup above. |
 | `region must be an AWS region name such as us-east-1` (catalog load) | Fix `modelConfig.region`. |
 | `Region '…' for Bedrock model … is not an AWS region name` | `AWS_REGION` or the AWS profile holds something else. The index fails. |
@@ -316,20 +328,29 @@ bill) again. Under sustained throttling a smaller `batchSize` wastes less.
 | `Bedrock rejected the credentials (HTTP 403 UnrecognizedClientException …)` | Wrong `accessKeyId`, a missing or stale `sessionToken`, or an invalid `apiKey`. |
 | `AWS credentials expired (HTTP 403 ExpiredTokenException …)` | Temporary credentials ran out. With an IAM role mongot retries and picks up fresh ones. With a `sessionToken` or a short-term `apiKey` in the catalog the index fails: replace them and restart mongot. With a `sessionToken` in the credentials file it keeps retrying until you update the file; in the environment, until you update it and restart mongot. |
 | `Bedrock does not know the model (HTTP 400 ValidationException …)` | Unknown `modelId` (Bedrock answers "The provided model identifier is invalid"), or the model isn't offered in that region. The index fails. |
-| `Bedrock rejected the request (HTTP 400 ValidationException …)` | Bedrock refused the request itself, not one text: e.g. `modelId` is a model with a different request body (Titan G1 answers "extraneous key [dimensions]"), or the model can't be invoked on demand in that region. The index fails. |
+| `Bedrock rejected the request (HTTP 400 ValidationException …)` | Bedrock refused the request itself, not one text: e.g. `modelId` is a provisioned throughput or application inference profile ARN for a model with a different request body (Titan G1 answers "extraneous key [dimensions]"; a plain id of another model is rejected when the catalog loads), or the model can't be invoked on demand in that region. The index fails. |
 | `numDimensions N for autoEmbed path … is not supported by model …` (`createSearchIndex`) | Use 256, 512 or 1024. |
 | `quantization … for autoEmbed path … is not supported by model …` (`createSearchIndex`) | Use `float`, or leave `quantization` out. |
 | `… produces 256, 512 or 1024 dimensions, but the index asks for N`, `… supports only float embeddings` | An index created before mongot checked these at creation. Recreate it. |
-| `Invalid Bedrock endpoint for model …` | `providerEndpoint` isn't a full `http(s)://` URL, or `modelId` contains characters that can't form one. |
+| `Invalid Bedrock request for model …: … contains whitespace or control characters` | A key or token has a line break or other control character, often from copying it; the message names the field. Wrong but well-formed keys get a 403 instead. |
+| `Invalid Bedrock endpoint for model …` | `providerEndpoint` isn't a full `http(s)://` URL, or it has a query (`?…`), a fragment (`#…`) or user info (`user@host`). |
 | `Got client error (HTTP 404 …)` | The request reached something that isn't Bedrock Runtime; check `providerEndpoint`. |
 | `Text is N characters, over the 50000-character limit …; not sent to Bedrock` | The text is too long; see [Long texts](#long-texts). That document gets no vector, the rest are unaffected. |
-| `Got invalid request … (HTTP 400 ValidationException …)` | Bedrock rejected one text as too long (`Too many input tokens`, `expected maxLength: 50000`); see [Long texts](#long-texts). That document gets no vector, the rest are unaffected. |
+| `Text is over the 8192-token limit of Amazon Titan Text Embeddings V2 (HTTP 400 ValidationException)`, or `… 50000-character limit …` | Bedrock rejected one text as too long; see [Long texts](#long-texts). The character variant is rare, since mongot holds back texts over 50,000 characters itself. That document gets no vector, the rest are unaffected. |
 | `Embedding provider rate limit exceeded, retry later` | Bedrock quota hit (`ThrottlingException`, `ServiceQuotaExceededException`). Retried with backoff; lower `batchSize` if it persists. Bedrock's own answer is logged at most once a minute as `Bedrock throttled N request(s) for model …`. |
 | `Model timeout (HTTP 408 …)`, `Model error (HTTP 424 …)`, `HTTP 5xx` | Service-side trouble. Retried with backoff per `errorHandlingConfig`. |
 | `returned N-dimensional vectors but the index expects M` | The endpoint answered with a vector of the wrong size; it is probably not Titan Text Embeddings V2. |
 
-Secret keys, session tokens and API keys are stripped from Bedrock's error text before
-it is logged, and the text is cut to 500 characters.
+The error messages above carry only the HTTP status and Bedrock's error type, because
+they reach `$vectorSearch` users and the index status, and Bedrock's answer can name the
+AWS account, role and instance (an access-denied answer quotes the caller's ARN). Bedrock's
+answer itself is logged as `Bedrock answered N request(s) for model … with HTTP … since
+the last report, latest: … Response body: …`: the first answer of each kind (HTTP status
+and error type, and for a 400 whether the model is unknown or the request was rejected) at
+once, then at most once a minute per kind; past 32 kinds the rest share one line. Texts
+over Titan's limits are reported by the too-long summary instead. Secret keys, session
+tokens and API keys are stripped from it before it is logged, also where the JSON escapes
+their characters (`\/`, `\u003d`), and it is cut to 500 characters.
 
 ## Metrics
 
@@ -344,10 +365,10 @@ Client metrics (prefix `embeddingClient`, tagged `provider`, `canonicalModel` an
 
 | Metric | Counts |
 | --- | --- |
-| `embeddingProviderErrors` | Failed batch attempts that will be retried: throttling, timeouts, 5xx, network errors. Tags `exceptionType`, `reason` (e.g. `rate_limit_exceeded`, `http_non_ok_status`, `http_io_exception`), `errorCode` (HTTP status, `429` for throttling, `408` for timeouts, `none` without one) and `rebatchAttempt`. Failed credentials and region lookups show up as `reason="unknown"`, `errorCode="none"`; a Bedrock host that doesn't resolve as `reason="http_io_exception"`, `errorCode="none"`. Same name and tags as the Voyage counter. |
+| `embeddingProviderErrors` | Failed batch attempts that will be retried: throttling, timeouts, 5xx, network errors. Tags `exceptionType`, `reason` (e.g. `rate_limit_exceeded`, `http_non_ok_status`, `http_io_exception`), `errorCode` (HTTP status, `429` for throttling, `408` for timeouts, `none` without one), `rebatchAttempt`, `inferenceCloud` and `inferenceGeography`. Failed credentials and region lookups show up as `reason="unknown"`, `errorCode="none"`; a Bedrock host that doesn't resolve as `reason="http_io_exception"`, `errorCode="none"`. Same name and tags as the Voyage counter. |
 | `inputTooLongCounter` | Texts over Titan's limits, by `limit`: `characters` (not sent) or `tokens` (rejected by Bedrock). See [Long texts](#long-texts). |
 | `invalidRequestCounter` | Requests rejected for non-retryable reasons (4xx). |
-| `inputTokenDistribution` | Tokens Bedrock counted (`inputTextTokenCount`) per batch. |
+| `inputTokenDistribution` | Tokens Bedrock counted (`inputTextTokenCount`) per batch, including the requests that succeeded in a batch that failed and is retried. |
 
 `failedRequestsByReason` (tagged `provider`, `canonicalModel`, `workload`, `reason`)
 counts embedding calls that still failed after all retries. For Bedrock, failures that

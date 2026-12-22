@@ -7,6 +7,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -15,6 +16,9 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
 import com.xgen.mongot.embedding.EmbeddingRequestContext;
@@ -22,6 +26,7 @@ import com.xgen.mongot.embedding.VectorOrError;
 import com.xgen.mongot.embedding.exceptions.EmbeddingProviderNonTransientException;
 import com.xgen.mongot.embedding.exceptions.EmbeddingProviderRateLimitException;
 import com.xgen.mongot.embedding.exceptions.EmbeddingProviderTransientException;
+import com.xgen.mongot.embedding.providers.configs.BedrockApiSchema;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingModelConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.BedrockEmbeddingCredentials;
@@ -34,6 +39,7 @@ import com.xgen.mongot.util.bson.FloatVector;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.Meter;
+import io.micrometer.core.instrument.Tag;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.io.IOException;
@@ -58,6 +64,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +72,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -74,11 +82,16 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.bson.BsonDocument;
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
+import org.junit.function.ThrowingRunnable;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
@@ -86,6 +99,31 @@ import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 
 public class BedrockClientTest {
+
+  private final ListAppender<ILoggingEvent> log = new ListAppender<>();
+
+  @Before
+  public void captureLog() {
+    this.log.start();
+    bedrockLogger().addAppender(this.log);
+  }
+
+  @After
+  public void releaseLog() {
+    bedrockLogger().detachAppender(this.log);
+  }
+
+  private static ch.qos.logback.classic.Logger bedrockLogger() {
+    return (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(BedrockClient.class);
+  }
+
+  /** Everything BedrockClient logged at WARN during the test, one line per event. */
+  private String loggedWarnings() {
+    return this.log.list.stream()
+        .filter(event -> event.getLevel() == Level.WARN)
+        .map(ILoggingEvent::getFormattedMessage)
+        .collect(Collectors.joining("\n"));
+  }
 
   private static final EmbeddingServiceConfig.ErrorHandlingConfig RETRY_CONFIG =
       new EmbeddingServiceConfig.ErrorHandlingConfig(3, 10L, 10L, 0.1);
@@ -298,8 +336,7 @@ public class BedrockClientTest {
 
   private static List<HttpRequest> captureRequests(HttpClient httpClient, int count) {
     ArgumentCaptor<HttpRequest> captor = ArgumentCaptor.forClass(HttpRequest.class);
-    verify(httpClient, times(count))
-        .sendAsync(captor.capture(), anyBodyHandler());
+    verify(httpClient, times(count)).sendAsync(captor.capture(), anyBodyHandler());
     return captor.getAllValues();
   }
 
@@ -352,10 +389,10 @@ public class BedrockClientTest {
     assertEquals(0.2f, floats(results.get(0))[1], 1e-6f);
     HttpRequest request = captureRequest(http);
     assertEquals("POST", request.method());
+    // without it the JDK client waits for headers forever, and a hung request keeps its permit
+    assertEquals(Optional.of(Duration.ofSeconds(60)), request.timeout());
     // ':' in the model id is escaped in the path
-    assertEquals(
-        US_EAST_1_INVOKE_URL,
-        request.uri().toString());
+    assertEquals(US_EAST_1_INVOKE_URL, request.uri().toString());
     assertEquals("application/json", header(request, "Content-Type"));
     assertEquals("application/json", header(request, "Accept"));
     assertEquals("20261112T101530Z", header(request, "X-Amz-Date"));
@@ -407,9 +444,7 @@ public class BedrockClientTest {
     assertEquals("Bearer " + API_KEY, header(request, "Authorization"));
     assertTrue(request.headers().firstValue("X-Amz-Date").isEmpty());
     assertEquals("application/json", header(request, "Content-Type"));
-    assertEquals(
-        US_EAST_1_INVOKE_URL,
-        request.uri().toString());
+    assertEquals(US_EAST_1_INVOKE_URL, request.uri().toString());
   }
 
   @Test
@@ -593,6 +628,62 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_credentialLookupFailingAfterSuccess_saysOutageAndKeepsCause() throws Exception {
+    AtomicBoolean reachable = new AtomicBoolean(true);
+    IllegalStateException outage = new IllegalStateException("instance metadata not reachable");
+    EmbeddingModelConfig model =
+        bedrockModel(
+            defaultModelConfig(), BedrockEmbeddingCredentials.defaultChain(), Optional.empty());
+    AwsCredentialsProvider flaky =
+        () -> {
+          if (!reachable.get()) {
+            throw outage;
+          }
+          return AwsBasicCredentials.create("AKIDLATER", "later-secret");
+        };
+    BedrockClient client =
+        newClient(
+            model, () -> flaky, BedrockClientTest::noDefaultRegion, new SimpleMeterRegistry());
+    BedrockClient.injectHttpClient(client, httpClientReturning(ok()));
+    client.embed(List.of("hello"), context(DIMS));
+    reachable.set(false);
+
+    EmbeddingProviderTransientException e =
+        assertThrows(
+            EmbeddingProviderTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("failed after it had worked"));
+    assertFalse(e.getMessage(), e.getMessage().contains("credentials.accessKeyId"));
+    assertSame(outage, e.getCause());
+  }
+
+  @Test
+  public void embed_noDefaultRegion_keepsCause() throws Exception {
+    IllegalStateException missing = new IllegalStateException("Unable to load region");
+    EmbeddingModelConfig model =
+        bedrockModel(
+            modelConfig(Optional.of(MODEL_ID), Optional.empty(), Optional.empty()),
+            staticKeys(),
+            Optional.empty());
+    BedrockClient client =
+        newClient(
+            model,
+            BedrockClientTest::noDefaultCredentials,
+            () -> {
+              throw missing;
+            },
+            new SimpleMeterRegistry());
+
+    EmbeddingProviderTransientException e =
+        assertThrows(
+            EmbeddingProviderTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertSame(missing, e.getCause());
+  }
+
+  @Test
   public void embed_failedCredentialLookup_isRetriedNextTime() throws Exception {
     AtomicInteger lookups = new AtomicInteger();
     EmbeddingModelConfig model =
@@ -664,6 +755,16 @@ public class BedrockClientTest {
             () -> client.embed(List.of("hello"), context(DIMS)));
 
     assertTrue(e.getMessage(), e.getMessage().contains("Invalid Bedrock endpoint"));
+    // only providerEndpoint can cause it, so the message must not send the operator elsewhere
+    assertFalse(e.getMessage(), e.getMessage().contains("modelId"));
+  }
+
+  @Test
+  public void invokeUri_modelIdWithReservedCharacters_staysInPath() {
+    // a model id can't make the URL invalid or move the route: it is always encoded
+    assertEquals(
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/a%20b%2Fc%3Fd%23e/invoke",
+        BedrockClient.invokeUri(Optional.empty(), "us-east-1", "a b/c?d#e").toString());
   }
 
   @Test
@@ -727,6 +828,46 @@ public class BedrockClientTest {
             () -> client.embed(List.of("hello"), context(DIMS)));
 
     assertFalse(e.getMessage(), e.getMessage().contains("key-secret"));
+    assertTrue(e.getMessage(), e.getMessage().contains("credentials.apiKey"));
+    verify(http, never()).sendAsync(any(HttpRequest.class), anyBodyHandler());
+  }
+
+  @Test
+  public void embed_requestFailsToBuild_givesPermitBack() throws Exception {
+    // a leaked permit per attempt would block every embed on this model after 64 retries, and
+    // updateConfig keeps the same client, so fixing the key would not help
+    BedrockClient client = newClient(bedrockModel(apiKey("bad\nkey")));
+    BedrockClient.injectHttpClient(client, httpClientReturning(ok()));
+
+    assertThrows(
+        EmbeddingProviderNonTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertEquals(BedrockClient.MAX_IN_FLIGHT_REQUESTS, client.availableInFlightPermitsForTesting());
+  }
+
+  @Test
+  public void embed_sessionTokenWithControlCharacter_namesStaticKeyFields() throws Exception {
+    BedrockClient client =
+        newClient(
+            bedrockModel(
+                new BedrockEmbeddingCredentials(
+                    Optional.of("AKIDEXAMPLE"),
+                    Optional.of("secret"),
+                    Optional.of("bad\ntoken-secret"),
+                    Optional.empty())));
+    HttpClient http = httpClientReturning(ok());
+    BedrockClient.injectHttpClient(client, http);
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertFalse(e.getMessage(), e.getMessage().contains("token-secret"));
+    assertTrue(
+        e.getMessage(),
+        e.getMessage().contains("credentials.accessKeyId or credentials.sessionToken"));
     verify(http, never()).sendAsync(any(HttpRequest.class), anyBodyHandler());
   }
 
@@ -746,6 +887,58 @@ public class BedrockClientTest {
         "http://localhost:4566/model/m/invoke",
         BedrockClient.invokeUri(Optional.of("http://localhost:4566///"), "ignored", "m")
             .toString());
+  }
+
+  @Test
+  public void invokeUri_endpointWithPathPrefix_keepsPortAndPrefix() {
+    assertEquals(
+        "https://proxy.example.com:8443/bedrock/model/m/invoke",
+        BedrockClient.invokeUri(Optional.of("https://proxy.example.com:8443/bedrock/"), "x", "m")
+            .toString());
+  }
+
+  @Test
+  public void invokeUri_endpointWithQuery_throws() {
+    // the route would land in the query and the request would go to the root path
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> BedrockClient.invokeUri(Optional.of("https://proxy.example.com/?a=1"), "x", "m"));
+  }
+
+  @Test
+  public void invokeUri_endpointWithFragment_throws() {
+    // the route would land in the fragment, which is never sent
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> BedrockClient.invokeUri(Optional.of("https://proxy.example.com/#a"), "x", "m"));
+  }
+
+  @Test
+  public void invokeUri_endpointWithUserInfo_throws() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            BedrockClient.invokeUri(Optional.of("https://user:pass@proxy.example.com/"), "x", "m"));
+  }
+
+  @Test
+  public void embed_endpointWithQuery_nonTransientAndSendsNothing() throws Exception {
+    BedrockClient client =
+        newClient(
+            bedrockModel(
+                defaultModelConfig(),
+                staticKeys(),
+                Optional.of("https://bedrock-runtime.us-east-1.amazonaws.com/?a=1")));
+    HttpClient http = httpClientReturning(ok());
+    BedrockClient.injectHttpClient(client, http);
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("no query, fragment or user info"));
+    verify(http, never()).sendAsync(any(HttpRequest.class), anyBodyHandler());
   }
 
   @Test
@@ -811,6 +1004,34 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_onlyEmptyAndTooLongInputs_answersWithoutAwsLookup() throws Exception {
+    // no region and the default chains: noDefaultCredentials and noDefaultRegion fail the test if
+    // either is consulted
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    EmbeddingModelConfig model =
+        bedrockModel(
+            modelConfig(Optional.of(MODEL_ID), Optional.empty(), Optional.empty()),
+            BedrockEmbeddingCredentials.defaultChain(),
+            Optional.empty());
+    BedrockClient client =
+        newClient(
+            model,
+            BedrockClientTest::noDefaultCredentials,
+            BedrockClientTest::noDefaultRegion,
+            registry);
+    HttpClient http = httpClientReturning(ok());
+    BedrockClient.injectHttpClient(client, http);
+
+    List<VectorOrError> results = client.embed(List.of("", "a".repeat(50_001)), context(DIMS));
+
+    assertEquals(VectorOrError.EMPTY_INPUT_ERROR, results.get(0));
+    String error = results.get(1).errorMessage.orElseThrow();
+    assertTrue(error, error.contains("50001 characters"));
+    assertEquals(1.0, count(registry, "inputTooLongCounter", "limit", "characters"), 0);
+    verify(http, never()).sendAsync(any(HttpRequest.class), anyBodyHandler());
+  }
+
+  @Test
   public void embed_recordsBilledInputTokens() throws Exception {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     BedrockClient client =
@@ -832,6 +1053,37 @@ public class BedrockClientTest {
     // one sample per batch: 3 inputs x 4 tokens each
     assertEquals(1, summary.count());
     assertEquals(12.0, summary.totalAmount(), 1e-9);
+  }
+
+  @Test
+  public void embed_partlyThrottledBatch_recordsTokensOfSucceededRequests() throws Exception {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    BedrockClient client =
+        newClient(
+            bedrockModel(staticKeys()),
+            BedrockClientTest::noDefaultCredentials,
+            BedrockClientTest::noDefaultRegion,
+            registry);
+    BedrockClient.injectHttpClient(
+        client,
+        httpClient(
+            text ->
+                CompletableFuture.completedFuture(
+                    text.equals("throttled") ? response(429, "{}", "ThrottlingException") : ok())));
+
+    assertThrows(
+        EmbeddingProviderRateLimitException.class,
+        () -> client.embed(List.of("one", "throttled"), context(DIMS)));
+
+    DistributionSummary summary =
+        registry.getMeters().stream()
+            .filter(meter -> meter.getId().getName().endsWith("inputTokenDistribution"))
+            .map(DistributionSummary.class::cast)
+            .findFirst()
+            .orElseThrow();
+    // "one" was billed although the batch failed and will be retried whole
+    assertEquals(1, summary.count());
+    assertEquals(4.0, summary.totalAmount(), 1e-9);
   }
 
   @Test
@@ -1068,8 +1320,11 @@ public class BedrockClientTest {
             EmbeddingProviderNonTransientException.class,
             () -> client.embed(List.of("one", "two"), context(DIMS)));
 
-    assertTrue(e.getMessage(), e.getMessage().contains("extraneous key [dimensions]"));
+    assertTrue(e.getMessage(), e.getMessage().contains("HTTP 400 ValidationException"));
     assertTrue(e.getMessage(), e.getMessage().contains("Titan Text Embeddings V2"));
+    // Bedrock's answer is for the operator, in the log
+    assertFalse(e.getMessage(), e.getMessage().contains("extraneous key"));
+    assertTrue(loggedWarnings(), loggedWarnings().contains("extraneous key [dimensions]"));
   }
 
   @Test
@@ -1094,8 +1349,7 @@ public class BedrockClientTest {
 
   @Test
   public void embed_quotaErrorsAsHttp400_areTransientRateLimits() throws Exception {
-    for (String errorType :
-        new String[] {"ServiceQuotaExceededException", "ThrottlingException"}) {
+    for (String errorType : new String[] {"ServiceQuotaExceededException", "ThrottlingException"}) {
       BedrockClient client =
           clientReturning(response(400, "{\"message\":\"slow down\"}", errorType));
 
@@ -1106,9 +1360,7 @@ public class BedrockClientTest {
               () -> client.embed(List.of("hello"), context(DIMS)));
 
       assertEquals(
-          errorType,
-          EmbeddingProviderTransientException.Reason.RATE_LIMIT_EXCEEDED,
-          e.getReason());
+          errorType, EmbeddingProviderTransientException.Reason.RATE_LIMIT_EXCEEDED, e.getReason());
     }
   }
 
@@ -1131,8 +1383,7 @@ public class BedrockClientTest {
   @Test
   public void embed_http403_nonTransientWithIamHint() throws Exception {
     BedrockClient client =
-        clientReturning(
-            response(403, "{\"message\":\"not authorized\"}", "AccessDeniedException"));
+        clientReturning(response(403, "{\"message\":\"not authorized\"}", "AccessDeniedException"));
 
     EmbeddingProviderNonTransientException e =
         assertThrows(
@@ -1170,44 +1421,85 @@ public class BedrockClientTest {
   }
 
   @Test
-  public void embed_defaultChain_picksUpRewrittenCredentialsFile() throws Exception {
+  public void embed_defaultChain_picksUpRewrittenCredentialsFile() throws Throwable {
     // the SDK rereads the credentials file on every lookup, so rotated keys need no restart
+    // Environment keys come before the profile in the chain and can't be cleared from Java. Bazel
+    // doesn't pass them to tests, but a run from an IDE may have them: skip rather than test them.
+    assumeTrue(
+        "AWS keys in the environment would be used instead of the test's file",
+        System.getenv("AWS_ACCESS_KEY_ID") == null
+            && System.getenv("AWS_WEB_IDENTITY_TOKEN_FILE") == null);
     Path file = Files.createTempFile("credentials", "");
-    String previous = System.getProperty("aws.sharedCredentialsFile");
-    System.setProperty("aws.sharedCredentialsFile", file.toString());
+    Path emptyConfig = Files.createTempFile("config", "");
+    // Keep the machine's own AWS setup out: system-property keys come before the profile in the
+    // chain, aws.profile could pick another profile, and ~/.aws/config could add one with SSO or
+    // credential_process. profileName also overrides AWS_PROFILE.
+    Map<String, Optional<String>> properties =
+        Map.of(
+            "aws.sharedCredentialsFile", Optional.of(file.toString()),
+            "aws.configFile", Optional.of(emptyConfig.toString()),
+            "aws.profile", Optional.of("default"),
+            "aws.accessKeyId", Optional.empty(),
+            "aws.secretAccessKey", Optional.empty(),
+            "aws.sessionToken", Optional.empty());
     try {
-      Files.writeString(
-          file, "[default]\naws_access_key_id = AKIAOLD\naws_secret_access_key = old-secret\n");
-      BedrockClient client =
-          newClient(
-              bedrockModel(
-                  defaultModelConfig(),
-                  BedrockEmbeddingCredentials.defaultChain(),
-                  Optional.empty()),
-              () -> DefaultCredentialsProvider.builder().build(),
-              BedrockClientTest::noDefaultRegion,
-              new SimpleMeterRegistry());
-      HttpClient http = httpClientReturning(ok());
-      BedrockClient.injectHttpClient(client, http);
+      withSystemProperties(
+          properties,
+          () -> {
+            Files.writeString(
+                file,
+                "[default]\naws_access_key_id = AKIAOLD\naws_secret_access_key = old-secret\n");
+            BedrockClient client =
+                newClient(
+                    bedrockModel(
+                        defaultModelConfig(),
+                        BedrockEmbeddingCredentials.defaultChain(),
+                        Optional.empty()),
+                    () -> DefaultCredentialsProvider.builder().profileName("default").build(),
+                    BedrockClientTest::noDefaultRegion,
+                    new SimpleMeterRegistry());
+            HttpClient http = httpClientReturning(ok());
+            BedrockClient.injectHttpClient(client, http);
 
-      client.embed(List.of("one"), context(DIMS));
-      Files.writeString(
-          file, "[default]\naws_access_key_id = AKIANEW\naws_secret_access_key = new-secret\n");
-      client.embed(List.of("two"), context(DIMS));
+            client.embed(List.of("one"), context(DIMS));
+            Files.writeString(
+                file,
+                "[default]\naws_access_key_id = AKIANEW\naws_secret_access_key = new-secret\n");
+            client.embed(List.of("two"), context(DIMS));
 
-      List<HttpRequest> requests = captureRequests(http, 2);
-      String first = header(requests.get(0), "Authorization");
-      assertTrue(first, first.contains("Credential=AKIAOLD/"));
-      String second = header(requests.get(1), "Authorization");
-      assertTrue(second, second.contains("Credential=AKIANEW/"));
-      assertSignatureValid(requests.get(1), "new-secret", "us-east-1");
+            List<HttpRequest> requests = captureRequests(http, 2);
+            String first = header(requests.get(0), "Authorization");
+            assertTrue(first, first.contains("Credential=AKIAOLD/"));
+            String second = header(requests.get(1), "Authorization");
+            assertTrue(second, second.contains("Credential=AKIANEW/"));
+            assertSignatureValid(requests.get(1), "new-secret", "us-east-1");
+          });
     } finally {
-      if (previous == null) {
-        System.clearProperty("aws.sharedCredentialsFile");
-      } else {
-        System.setProperty("aws.sharedCredentialsFile", previous);
-      }
       Files.delete(file);
+      Files.delete(emptyConfig);
+    }
+  }
+
+  /** Runs {@code body} with system properties set (or cleared, when empty), then restores them. */
+  private static void withSystemProperties(
+      Map<String, Optional<String>> properties, ThrowingRunnable body) throws Throwable {
+    Map<String, String> previous = new HashMap<>();
+    properties.keySet().forEach(name -> previous.put(name, System.getProperty(name)));
+    properties.forEach(
+        (name, value) ->
+            value.ifPresentOrElse(
+                text -> System.setProperty(name, text), () -> System.clearProperty(name)));
+    try {
+      body.run();
+    } finally {
+      previous.forEach(
+          (name, value) -> {
+            if (value == null) {
+              System.clearProperty(name);
+            } else {
+              System.setProperty(name, value);
+            }
+          });
     }
   }
 
@@ -1312,6 +1604,31 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_retryableFailure_providerErrorHasVoyageTagKeys() throws Exception {
+    // Prometheus drops a meter whose tag keys differ from those already registered under its
+    // name, so with Voyage in the same process one provider's errors would go missing
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    BedrockClient client = meteredClientReturning(response(503, "{}", ""), registry);
+
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+
+    Meter.Id id = counters(registry, "embeddingProviderErrors").get(0).getId();
+    assertEquals(
+        List.of(
+            "errorCode",
+            "exceptionType",
+            "inferenceCloud",
+            "inferenceGeography",
+            "reason",
+            "rebatchAttempt"),
+        id.getTags().stream().map(Tag::getKey).toList());
+    assertEquals("UNKNOWN", id.getTag("inferenceCloud"));
+    assertEquals("UNKNOWN", id.getTag("inferenceGeography"));
+  }
+
+  @Test
   public void embed_transportFailures_countedWithoutHttpStatus() throws Exception {
     Map<Throwable, String> errorCodes =
         Map.of(
@@ -1361,9 +1678,11 @@ public class BedrockClientTest {
             EmbeddingProviderTransientException.class,
             () -> client.embed(List.of("hello"), context(DIMS)));
 
-    assertTrue(e.getMessage(), e.getMessage().contains("<html>xxx"));
-    assertFalse(e.getMessage(), e.getMessage().contains("</html>"));
-    assertTrue(e.getMessage(), e.getMessage().length() < 700);
+    assertFalse(e.getMessage(), e.getMessage().contains("<html>"));
+    String logged = loggedWarnings();
+    assertTrue(logged, logged.contains("<html>xxx"));
+    assertFalse(logged, logged.contains("</html>"));
+    assertTrue(logged, logged.contains("x..."));
   }
 
   @Test
@@ -1376,6 +1695,56 @@ public class BedrockClientTest {
             () -> client.embed(List.of("hello"), context(DIMS)));
 
     assertEquals(EmbeddingProviderTransientException.Reason.RESPONSE_PARSE_ERROR, e.getReason());
+    assertTrue(e.getMessage(), e.getMessage().contains("model titan-embed-text-v2"));
+    assertTrue(e.getMessage(), e.getMessage().contains("HTTP 200, Content-Type none"));
+    assertTrue(e.getMessage(), e.getMessage().contains("check providerEndpoint"));
+    assertTrue(
+        String.valueOf(e.getCause()),
+        e.getCause() instanceof BedrockApiSchema.MalformedResponseException);
+  }
+
+  @Test
+  public void embed_malformedOkBody_keepsOnlyPlainMediaType() throws Exception {
+    BedrockClient client = newClient(bedrockModel(apiKey(API_KEY)));
+    HttpResponse<String> answer = mock(HttpResponse.class);
+    doReturn(200).when(answer).statusCode();
+    doReturn("<html>proxy</html>").when(answer).body();
+    doReturn(
+            HttpHeaders.of(
+                Map.of("Content-Type", List.of("text/html; charset=utf-8; echo=" + API_KEY)),
+                (name, value) -> true))
+        .when(answer)
+        .headers();
+    BedrockClient.injectHttpClient(client, httpClientReturning(answer));
+
+    EmbeddingProviderTransientException e =
+        assertThrows(
+            EmbeddingProviderTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("Content-Type text/html)"));
+    assertFalse(e.getMessage(), e.getMessage().contains(API_KEY));
+  }
+
+  @Test
+  public void embed_malformedOkBody_secretAsMediaType_unrecognized() throws Exception {
+    // a session token has '/' and '+', so it could pass for type/subtype if it weren't redacted
+    BedrockClient client = newClient(bedrockModel(sessionKeys()));
+    HttpResponse<String> answer = mock(HttpResponse.class);
+    doReturn(200).when(answer).statusCode();
+    doReturn("<html>proxy</html>").when(answer).body();
+    doReturn(HttpHeaders.of(Map.of("Content-Type", List.of(SECRET_KEY)), (name, value) -> true))
+        .when(answer)
+        .headers();
+    BedrockClient.injectHttpClient(client, httpClientReturning(answer));
+
+    EmbeddingProviderTransientException e =
+        assertThrows(
+            EmbeddingProviderTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertTrue(e.getMessage(), e.getMessage().contains("Content-Type unrecognized"));
+    assertFalse(e.getMessage(), e.getMessage().contains("K7MDENG"));
   }
 
   @Test
@@ -1394,28 +1763,35 @@ public class BedrockClientTest {
   @Test
   public void embed_mixedFailures_nonTransientWinsAndAllRequestsAreAwaited() throws Exception {
     BedrockClient client = newClient(bedrockModel(staticKeys()));
-    CompletableFuture<HttpResponse<String>> slow = new CompletableFuture<>();
+    // answers only once the batch waits for it, which is after both failures were seen; a batch
+    // that gave up early would leave it pending or cancel it
+    CompletableFuture<HttpResponse<String>> slow =
+        new CompletableFuture<>() {
+          @Override
+          public HttpResponse<String> get() throws InterruptedException, ExecutionException {
+            complete(ok());
+            return super.get();
+          }
+        };
     HttpClient http =
         httpClient(
             text ->
                 switch (text) {
                   case "throttled" ->
-                      CompletableFuture.completedFuture(
-                          response(429, "{}", "ThrottlingException"));
+                      CompletableFuture.completedFuture(response(429, "{}", "ThrottlingException"));
                   case "denied" ->
                       CompletableFuture.completedFuture(
                           response(403, "{}", "AccessDeniedException"));
                   default -> slow;
                 });
     BedrockClient.injectHttpClient(client, http);
-    // the slow request finishes after the failures were seen
-    CompletableFuture.delayedExecutor(100, TimeUnit.MILLISECONDS)
-        .execute(() -> slow.complete(ok()));
 
     assertThrows(
         EmbeddingProviderNonTransientException.class,
         () -> client.embed(List.of("throttled", "denied", "slow"), context(DIMS)));
 
+    // a cancelled future counts as done, so check it completed normally
+    assertFalse("the batch must not cancel requests it can wait for", slow.isCancelled());
     assertTrue("the batch must wait for every request before failing", slow.isDone());
   }
 
@@ -1438,10 +1814,183 @@ public class BedrockClientTest {
             EmbeddingProviderNonTransientException.class,
             () -> client.embed(List.of("hello"), context(DIMS)));
 
-    assertFalse(e.getMessage(), e.getMessage().contains(SESSION_TOKEN));
-    assertFalse(e.getMessage(), e.getMessage().contains(SECRET_KEY));
-    assertTrue(e.getMessage(), e.getMessage().contains("<REDACTED>"));
     assertTrue(e.getMessage(), e.getMessage().contains("signature mismatch"));
+    String logged = loggedWarnings();
+    assertTrue(logged, logged.contains("The request signature we calculated"));
+    assertFalse(logged, logged.contains(SESSION_TOKEN));
+    assertFalse(logged, logged.contains(SECRET_KEY));
+    assertTrue(logged, logged.contains("<REDACTED>"));
+  }
+
+  @Test
+  public void embed_accessDenied_keepsCallerArnOutOfMessage() throws Exception {
+    // the message reaches $vectorSearch users and the index status; the ARN names the account,
+    // role and instance
+    String arn = "arn:aws:sts::123456789012:assumed-role/mongot-prod/i-0abc";
+    BedrockClient client =
+        clientReturning(
+            response(
+                403,
+                "{\"message\":\"User: "
+                    + arn
+                    + " is not authorized to perform:"
+                    + " bedrock:InvokeModel\"}",
+                "AccessDeniedException:http://internal.amazon.com/coral/"));
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertFalse(e.getMessage(), e.getMessage().contains("123456789012"));
+    assertTrue(e.getMessage(), e.getMessage().contains("HTTP 403 AccessDeniedException"));
+    assertTrue(e.getMessage(), e.getMessage().contains("in the mongot log"));
+    assertTrue(loggedWarnings(), loggedWarnings().contains(arn));
+  }
+
+  @Test
+  public void embed_newKindOfErrorAnswer_loggedAtOnce() throws Exception {
+    // the message points the operator at the log, so a 403 right after a logged 503 must not be
+    // swallowed by the once-a-minute limit; the clock doesn't move in this test
+    BedrockClient client = newClient(bedrockModel(staticKeys()));
+    BedrockClient.injectHttpClient(
+        client,
+        httpClient(
+            text ->
+                CompletableFuture.completedFuture(
+                    text.equals("denied")
+                        ? response(403, "{\"message\":\"not authorized\"}", "AccessDeniedException")
+                        : response(503, "{\"message\":\"unavailable\"}", ""))));
+
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("busy"), context(DIMS)));
+    assertThrows(
+        EmbeddingProviderTransientException.class,
+        () -> client.embed(List.of("busy"), context(DIMS)));
+    assertThrows(
+        EmbeddingProviderNonTransientException.class,
+        () -> client.embed(List.of("denied"), context(DIMS)));
+
+    String logged = loggedWarnings();
+    assertTrue(logged, logged.contains("with HTTP 403 AccessDeniedException"));
+    assertTrue(logged, logged.contains("not authorized"));
+    // the repeated 503 is counted, not logged again
+    assertEquals(logged, 1, logged.split("unavailable", -1).length - 1);
+  }
+
+  @Test
+  public void embed_rejectedRequestAfterTooLongText_loggedAtOnce() throws Exception {
+    // both are HTTP 400 ValidationException; the one that fails the index must still be logged
+    BedrockClient client = newClient(bedrockModel(staticKeys()));
+    BedrockClient.injectHttpClient(
+        client,
+        httpClient(
+            text ->
+                CompletableFuture.completedFuture(
+                    response(
+                        400,
+                        text.equals("too long")
+                            ? "{\"message\":\"Too many input tokens\"}"
+                            : "{\"message\":\"extraneous key [dimensions] is not permitted\"}",
+                        "ValidationException"))));
+
+    client.embed(List.of("too long"), context(DIMS));
+    assertThrows(
+        EmbeddingProviderNonTransientException.class,
+        () -> client.embed(List.of("other"), context(DIMS)));
+
+    assertTrue(loggedWarnings(), loggedWarnings().contains("extraneous key [dimensions]"));
+  }
+
+  @Test
+  public void embed_errorTypeThatIsNotAName_leftOutOfMessage() throws Exception {
+    // a proxy in front of a custom endpoint may put its own text in the header
+    BedrockClient client = clientReturning(response(403, "{}", "denied for 10.0.0.5 by proxy"));
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertFalse(e.getMessage(), e.getMessage().contains("10.0.0.5"));
+    assertTrue(e.getMessage(), e.getMessage().contains("HTTP 403;"));
+  }
+
+  @Test
+  public void redact_secretWithJsonEscapedSlash_isRedacted() {
+    // JSON encoders may write '/' as '\/'; the session token and secret key contain slashes
+    assertEquals(
+        "key=<REDACTED>",
+        BedrockClient.redact(
+            "key=wJalrXUtnFEMI\\/K7MDENG+bPxRfiCYEXAMPLEKEY", List.of(SECRET_KEY)));
+  }
+
+  @Test
+  public void redact_secretWithUnicodeEscapes_isRedacted() {
+    // e.g. an encoder with HTML escaping writes '=' as '='
+    assertEquals(
+        "token=<REDACTED>",
+        BedrockClient.redact("token=abc\\u002Fdef\\u002bghi\\u003d", List.of("abc/def+ghi=")));
+  }
+
+  @Test
+  public void redact_secretHoldingBackslashSequence_isRedactedAsGiven() {
+    // a plain-text answer quoting such a secret verbatim; decoding first would turn it into
+    // "abc/def" and the match would be lost
+    assertEquals("key=<REDACTED>", BedrockClient.redact("key=abc\\/def", List.of("abc\\/def")));
+  }
+
+  @Test
+  public void redact_escapedControlCharacter_staysEscaped() {
+    // decoded, it would split the log line
+    String newlineAsHexCode = "\\" + "u000a";
+    assertEquals(
+        "one\\ntwo" + newlineAsHexCode,
+        BedrockClient.redact("one\\ntwo" + newlineAsHexCode, List.of()));
+  }
+
+  @Test
+  public void embed_errorBodyQuotingApiKey_redactedInLog() throws Exception {
+    BedrockClient client = newClient(bedrockModel(apiKey(API_KEY)));
+    BedrockClient.injectHttpClient(
+        client,
+        httpClientReturning(
+            response(
+                403,
+                "{\"message\":\"Invalid API key: Bearer " + API_KEY + "\"}",
+                "UnrecognizedClientException")));
+
+    EmbeddingProviderNonTransientException e =
+        assertThrows(
+            EmbeddingProviderNonTransientException.class,
+            () -> client.embed(List.of("hello"), context(DIMS)));
+
+    assertFalse(e.getMessage(), e.getMessage().contains(API_KEY));
+    String logged = loggedWarnings();
+    assertTrue(logged, logged.contains("Invalid API key: Bearer <REDACTED>"));
+    assertFalse(logged, logged.contains(API_KEY));
+  }
+
+  @Test
+  public void embed_errorBodyWithEscapedSecret_redactedInLog() throws Exception {
+    BedrockClient client = newClient(bedrockModel(sessionKeys()));
+    String escapedSecret = SECRET_KEY.replace("/", "\\/");
+    BedrockClient.injectHttpClient(
+        client,
+        httpClientReturning(
+            response(
+                403,
+                "{\"message\":\"signature mismatch, secret " + escapedSecret + "\"}",
+                "InvalidSignatureException")));
+
+    assertThrows(
+        EmbeddingProviderNonTransientException.class,
+        () -> client.embed(List.of("hello"), context(DIMS)));
+
+    String logged = loggedWarnings();
+    assertTrue(logged, logged.contains("signature mismatch, secret <REDACTED>"));
+    assertFalse(logged, logged.contains("K7MDENG"));
   }
 
   @Test
@@ -1786,6 +2335,25 @@ public class BedrockClientTest {
   }
 
   @Test
+  public void embed_sendAsyncThrowsMidBatch_cancelsRequestsAlreadySent() throws Exception {
+    BedrockClient client = newClient(bedrockModel(staticKeys()));
+    CompletableFuture<HttpResponse<String>> first = new CompletableFuture<>();
+    HttpClient http = mock(HttpClient.class);
+    doReturn(first)
+        .doThrow(new IllegalStateException("unexpected"))
+        .when(http)
+        .sendAsync(any(HttpRequest.class), anyBodyHandler());
+    doReturn(true).when(http).awaitTermination(any(Duration.class));
+    BedrockClient.injectHttpClient(client, http);
+
+    assertThrows(
+        IllegalStateException.class, () -> client.embed(List.of("one", "two"), context(DIMS)));
+
+    // left running, it would keep its permit and the provider's quota
+    assertTrue(first.isCancelled());
+  }
+
+  @Test
   public void embed_interruptedWhileWaiting_cancelsBatchAndRestoresInterruptFlag()
       throws Exception {
     BedrockClient client = newClient(bedrockModel(staticKeys()));
@@ -1846,10 +2414,12 @@ public class BedrockClientTest {
   @Test(timeout = 30_000)
   public void embed_sendAsyncThrows_doesNotLeakInFlightPermits() throws Exception {
     BedrockClient client = newClient(bedrockModel(staticKeys()));
+    // the JDK client answers a shut-down client with a failed future; a throw from sendAsync is
+    // a programming error, which must still give the permit back
     HttpClient broken = mock(HttpClient.class);
     doAnswer(
             invocation -> {
-              throw new IllegalStateException("client is shut down");
+              throw new IllegalStateException("unexpected");
             })
         .when(broken)
         .sendAsync(any(HttpRequest.class), anyBodyHandler());
@@ -1984,8 +2554,7 @@ public class BedrockClientTest {
             this.received.add(
                 new Received(
                     exchange.getRequestURI().getRawPath(), exchange.getRequestHeaders(), body));
-            Answer reply =
-                answer.apply(BsonDocument.parse(body).getString("inputText").getValue());
+            Answer reply = answer.apply(BsonDocument.parse(body).getString("inputText").getValue());
             if (!reply.errorType().isEmpty()) {
               exchange.getResponseHeaders().add("x-amzn-ErrorType", reply.errorType());
             }
@@ -2089,7 +2658,7 @@ public class BedrockClientTest {
       assertTrue(results.get(0).vector.isPresent());
       String error = results.get(1).errorMessage.orElseThrow();
       assertTrue(error, error.contains("HTTP 400 ValidationException"));
-      assertTrue(error, error.contains("Too many input tokens"));
+      assertTrue(error, error.contains("8192-token limit"));
 
       assertThrows(
           EmbeddingProviderRateLimitException.class,
@@ -2120,11 +2689,7 @@ public class BedrockClientTest {
 
   /** Same check on the headers, path and body as some server received them. */
   private static void assertSignatureValid(
-      Function<String, String> header,
-      String rawPath,
-      String body,
-      String secretKey,
-      String region)
+      Function<String, String> header, String rawPath, String body, String secretKey, String region)
       throws Exception {
     Matcher matcher = AUTHORIZATION.matcher(header.apply("Authorization"));
     assertTrue(header.apply("Authorization"), matcher.matches());

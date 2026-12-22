@@ -790,7 +790,6 @@ public class EmbeddingServiceManagerConfigTest {
     assertEquals(Optional.of("test-secret"), creds.secretAccessKey);
     assertTrue(creds.hasStaticKeys());
     assertFalse(creds.hasApiKey());
-
   }
 
   @Test
@@ -917,5 +916,97 @@ public class EmbeddingServiceManagerConfigTest {
                 catalog.replace(
                     "modelId: amazon.titan-embed-text-v2:0", "modelId: amazon.titan-embed-text-v1"))
             .isEmpty());
+  }
+
+  @Test
+  public void loadEmbeddingServiceConfig_bedrockOtherModelNameWithoutModelId_failsClosed()
+      throws Exception {
+    // modelId defaults to modelName, so this would invoke Titan G1 on every text
+    String catalog =
+        """
+        configs:
+          - modelName: amazon.titan-embed-text-v1
+            embeddingProvider: AWS_BEDROCK
+            config:
+              modelConfig:
+                region: us-east-1
+              errorHandlingConfig:
+                maxRetries: 10
+                initialRetryWaitMs: 500
+                maxRetryWaitMs: 30000
+                jitter: 0.1
+        """;
+
+    assertTrue(loadCatalog(catalog).isEmpty());
+  }
+
+  @Test
+  public void loadEmbeddingServiceConfig_bedrockOtherModelNameWithoutTierModelId_failsClosed()
+      throws Exception {
+    // only the query tier sets modelId, so changeStream and collectionScan would send the name
+    String catalog =
+        """
+        configs:
+          - modelName: cohere.embed-english-v3
+            embeddingProvider: AWS_BEDROCK
+            config:
+              modelConfig:
+                region: us-east-1
+              errorHandlingConfig:
+                maxRetries: 10
+                initialRetryWaitMs: 500
+                maxRetryWaitMs: 30000
+                jitter: 0.1
+              query:
+                modelConfig:
+                  modelId: amazon.titan-embed-text-v2:0
+        """;
+
+    assertTrue(loadCatalog(catalog).isEmpty());
+  }
+
+  @Test
+  public void loadEmbeddingServiceConfig_bedrockOtherModelNameWithModelId_parses()
+      throws Exception {
+    // with modelId set, modelName is only the label indexes reference
+    String catalog =
+        """
+        configs:
+          - modelName: amazon.titan-embed-text-v1
+            embeddingProvider: AWS_BEDROCK
+            config:
+              modelConfig:
+                modelId: amazon.titan-embed-text-v2:0
+                region: us-east-1
+              errorHandlingConfig:
+                maxRetries: 10
+                initialRetryWaitMs: 500
+                maxRetryWaitMs: 30000
+                jitter: 0.1
+        """;
+
+    assertTrue(loadCatalog(catalog).isPresent());
+  }
+
+  @Test
+  public void loadEmbeddingServiceConfig_bedrockTitanV2ModelNameWithoutModelId_parses()
+      throws Exception {
+    // the model's own id works as the catalog name
+    String catalog =
+        """
+        configs:
+          - modelName: amazon.titan-embed-text-v2:0
+            embeddingProvider: AWS_BEDROCK
+            config:
+              modelConfig:
+                region: us-east-1
+              errorHandlingConfig:
+                maxRetries: 10
+                initialRetryWaitMs: 500
+                maxRetryWaitMs: 30000
+                jitter: 0.1
+        """;
+
+    assertTrue(loadCatalog(catalog).isPresent());
   }
 }
