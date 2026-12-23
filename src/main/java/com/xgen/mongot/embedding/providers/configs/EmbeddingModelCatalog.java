@@ -1,6 +1,7 @@
 package com.xgen.mongot.embedding.providers.configs;
 
 import com.xgen.mongot.embedding.exceptions.EmbeddingProviderNonTransientException;
+import com.xgen.mongot.index.definition.quantization.VectorAutoEmbedQuantization;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -39,18 +40,38 @@ public class EmbeddingModelCatalog {
           "voyage-4-lite", Set.of("voyage-4", "voyage-4-large"));
 
   /**
-   * Returns the output dimensions {@code modelName} accepts, from the registered model config's
-   * {@code supportedDimensions}. Empty means the model is unregistered or its config does not list
-   * them, and callers should accept any dimension.
+   * Returns the output dimensions {@code modelName} accepts: the Voyage config's {@code
+   * supportedDimensions}, or the fixed set a Bedrock Titan model produces. Empty means the model is
+   * unregistered or its config does not list them, and callers should accept any dimension.
    */
   public static Optional<List<Integer>> getSupportedDimensions(String modelName) {
     EmbeddingModelConfig config = REGISTERED_MODEL_CONFIGS.get(modelName.toLowerCase(Locale.ROOT));
     if (config == null) {
       return Optional.empty();
     }
+    EmbeddingServiceConfig.ModelConfig modelConfig = config.collectionScan().modelConfig();
+    if (modelConfig instanceof EmbeddingServiceConfig.VoyageModelConfig voyageConfig) {
+      return voyageConfig.supportedDimensions;
+    }
+    return modelConfig instanceof EmbeddingServiceConfig.BedrockModelConfig
+        ? Optional.of(BedrockApiSchema.TITAN_DIMENSIONS)
+        : Optional.empty();
+  }
+
+  /**
+   * Returns the index {@code quantization} values {@code modelName} can serve. Empty means the
+   * model is unregistered or takes any of them.
+   */
+  public static Optional<List<VectorAutoEmbedQuantization>> getSupportedQuantizations(
+      String modelName) {
+    EmbeddingModelConfig config = REGISTERED_MODEL_CONFIGS.get(modelName.toLowerCase(Locale.ROOT));
+    if (config == null) {
+      return Optional.empty();
+    }
+    // the Bedrock client only asks Titan for float vectors
     return config.collectionScan().modelConfig()
-            instanceof EmbeddingServiceConfig.VoyageModelConfig voyageConfig
-        ? voyageConfig.supportedDimensions
+            instanceof EmbeddingServiceConfig.BedrockModelConfig
+        ? Optional.of(List.of(VectorAutoEmbedQuantization.FLOAT))
         : Optional.empty();
   }
 

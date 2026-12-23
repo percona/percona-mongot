@@ -1,5 +1,7 @@
 package com.xgen.mongot.embedding.providers.configs;
 
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.BedrockEmbeddingCredentials;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.BedrockModelConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EmbeddingProvider;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.HuggingFaceEmbeddingCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.HuggingFaceModelConfig;
@@ -47,8 +49,8 @@ public class EmbeddingConfigFactory {
       case VOYAGE -> VoyageEmbeddingCredentials.fromBson(parser);
       case OPENAI_COMPATIBLE -> OpenAiEmbeddingCredentials.fromBson(parser);
       case HUGGINGFACE_INFERENCE -> HuggingFaceEmbeddingCredentials.fromBson(parser);
-      case AWS_BEDROCK, COHERE ->
-          throw new IllegalStateException("Unsupported provider: " + provider);
+      case AWS_BEDROCK -> BedrockEmbeddingCredentials.fromBson(parser);
+      case COHERE -> throw new IllegalStateException("Unsupported provider: " + provider);
     };
   }
 
@@ -60,8 +62,8 @@ public class EmbeddingConfigFactory {
       case VOYAGE -> VoyageModelConfig.fromBson(parser);
       case OPENAI_COMPATIBLE -> OpenAiModelConfig.fromBson(parser);
       case HUGGINGFACE_INFERENCE -> HuggingFaceModelConfig.fromBson(parser);
-      case AWS_BEDROCK, COHERE ->
-          throw new IllegalStateException("Unsupported provider: " + provider);
+      case AWS_BEDROCK -> BedrockModelConfig.fromBson(parser);
+      case COHERE -> throw new IllegalStateException("Unsupported provider: " + provider);
     };
   }
 }

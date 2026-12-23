@@ -306,30 +306,79 @@ public class EmbeddingClientFactoryTest {
     }
   }
 
+  private static EmbeddingModelConfig bedrockModel() {
+    EmbeddingServiceConfig.EmbeddingConfig config =
+        new EmbeddingServiceConfig.EmbeddingConfig(
+            Optional.empty(),
+            new EmbeddingServiceConfig.BedrockModelConfig(
+                Optional.of("amazon.titan-embed-text-v2:0"),
+                Optional.of("us-east-1"),
+                Optional.of(1024),
+                Optional.of(8),
+                Optional.of(65_536),
+                Optional.empty(),
+                Optional.empty()),
+            RETRY_CONFIG,
+            // default credential chain: building the client must not try to resolve it
+            EmbeddingServiceConfig.BedrockEmbeddingCredentials.defaultChain(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            true,
+            Optional.empty(),
+            false,
+            Optional.empty());
+    return EmbeddingModelConfig.create(
+        "titan-embed-text-v2", EmbeddingServiceConfig.EmbeddingProvider.AWS_BEDROCK, config);
+  }
+
+  @Test
+  public void awsBedrock_buildsBedrockClient_forEveryTier() {
+    EmbeddingModelConfig model = bedrockModel();
+    EmbeddingClientFactory factory =
+        new EmbeddingClientFactory(
+            new SimpleMeterRegistry(),
+            Optional.empty(),
+            DeploymentEnvironment.ATLAS,
+            Optional.of(Set.of(EmbeddingServiceConfig.ServiceTier.values())));
+
+    for (EmbeddingServiceConfig.ServiceTier tier : EmbeddingServiceConfig.ServiceTier.values()) {
+      EmbeddingModelConfig.ConsolidatedWorkloadParams params =
+          switch (tier) {
+            case QUERY -> model.query();
+            case CHANGE_STREAM -> model.changeStream();
+            case COLLECTION_SCAN -> model.collectionScan();
+          };
+
+      // flex tier / congestion semaphore are Voyage-only and must not affect Bedrock clients
+      ClientInterface client =
+          factory.createEmbeddingClient(model, tier, params, Optional.of(testSemaphore()));
+
+      assertTrue(
+          "Expected AWS_BEDROCK provider to build a BedrockClient for tier " + tier,
+          client instanceof BedrockClient);
+    }
+  }
+
   @Test
   public void unsupportedProviders_throw() {
     EmbeddingModelConfig base = openAiCompatibleModel();
     EmbeddingClientFactory factory =
         new EmbeddingClientFactory(new SimpleMeterRegistry(), DeploymentEnvironment.COMMUNITY);
-    for (EmbeddingServiceConfig.EmbeddingProvider provider :
-        new EmbeddingServiceConfig.EmbeddingProvider[] {
-          EmbeddingServiceConfig.EmbeddingProvider.AWS_BEDROCK,
-          EmbeddingServiceConfig.EmbeddingProvider.COHERE
-        }) {
-      EmbeddingModelConfig model =
-          new EmbeddingModelConfig(
-              base.name(),
-              provider,
-              false,
-              base.query(),
-              base.changeStream(),
-              base.collectionScan());
-      assertThrows(
-          UnsupportedOperationException.class,
-          () ->
-              factory.createEmbeddingClient(
-                  model, EmbeddingServiceConfig.ServiceTier.QUERY, model.query()));
-    }
+    EmbeddingModelConfig model =
+        new EmbeddingModelConfig(
+            base.name(),
+            EmbeddingServiceConfig.EmbeddingProvider.COHERE,
+            false,
+            base.query(),
+            base.changeStream(),
+            base.collectionScan());
+    assertThrows(
+        UnsupportedOperationException.class,
+        () ->
+            factory.createEmbeddingClient(
+                model, EmbeddingServiceConfig.ServiceTier.QUERY, model.query()));
   }
 
   private static boolean useFlexTierField(ClientInterface client) throws Exception {

@@ -1,6 +1,7 @@
 package com.xgen.mongot.embedding.providers.configs;
 
 import com.google.errorprone.annotations.Var;
+import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.BedrockModelConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EmbeddingConfig;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EmbeddingCredentials;
 import com.xgen.mongot.embedding.providers.configs.EmbeddingServiceConfig.EmbeddingProvider;
@@ -183,7 +184,11 @@ public record EmbeddingModelConfig(
                   consolidateHuggingFaceModelConfig(
                       (HuggingFaceModelConfig) baseModelConfig,
                       (HuggingFaceModelConfig) overrideModelConfig);
-              case AWS_BEDROCK, COHERE ->
+              case AWS_BEDROCK ->
+                  consolidateBedrockModelConfig(
+                      (BedrockModelConfig) baseModelConfig,
+                      (BedrockModelConfig) overrideModelConfig);
+              case COHERE ->
                   throw new IllegalArgumentException(
                       "Unsupported model provider: " + baseModelConfig.getModelProvider());
             };
@@ -208,9 +213,9 @@ public record EmbeddingModelConfig(
                   + baseCredentials.getCredentialProvider());
         }
         switch (baseCredentials.getCredentialProvider()) {
-          case VOYAGE, OPENAI_COMPATIBLE, HUGGINGFACE_INFERENCE ->
+          case VOYAGE, OPENAI_COMPATIBLE, HUGGINGFACE_INFERENCE, AWS_BEDROCK ->
               consolidatedCredentials = overrideCredentials;
-          case AWS_BEDROCK, COHERE ->
+          case COHERE ->
               throw new IllegalArgumentException(
                   "Unsupported credential provider: " + baseCredentials.getCredentialProvider());
         }
@@ -295,6 +300,18 @@ public record EmbeddingModelConfig(
         overrideModelConfig.truncate.or(() -> baseModelConfig.truncate),
         overrideModelConfig.queryPrefix.or(() -> baseModelConfig.queryPrefix),
         overrideModelConfig.documentPrefix.or(() -> baseModelConfig.documentPrefix));
+  }
+
+  private static ModelConfig consolidateBedrockModelConfig(
+      BedrockModelConfig baseModelConfig, BedrockModelConfig overrideModelConfig) {
+    return new BedrockModelConfig(
+        overrideModelConfig.modelId.or(() -> baseModelConfig.modelId),
+        overrideModelConfig.region.or(() -> baseModelConfig.region),
+        overrideModelConfig.outputDimensions.or(() -> baseModelConfig.outputDimensions),
+        overrideModelConfig.batchSize.or(() -> baseModelConfig.batchSize),
+        overrideModelConfig.batchTokenLimit.or(() -> baseModelConfig.batchTokenLimit),
+        overrideModelConfig.quantization.or(() -> baseModelConfig.quantization),
+        overrideModelConfig.normalize.or(() -> baseModelConfig.normalize));
   }
 
   @Override
