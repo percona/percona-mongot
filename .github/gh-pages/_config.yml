@@ -1,0 +1,10 @@
+theme: jekyll-theme-midnight
+title: CVE Status
+description: Percona Search for MongoDB
+show_downloads: false
+
+# Project site served at <owner>.github.io/percona-mongot. PR previews override
+# this with --baseurl in update-cve-status.yml.
+baseurl: /percona-mongot
+exclude:
+  - vex/README.md

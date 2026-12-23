@@ -1,0 +1,65 @@
+name: Deploy GitHub Pages site
+
+# Single owner of the site shell (the Jekyll sources under .github/gh-pages/)
+# and the OpenVEX files (vex/). update-cve-status.yml only publishes its own
+# paths (cve-data/, pr-preview/), which this workflow leaves untouched.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/gh-pages/**"
+      - "vex/**"
+      - ".github/workflows/deploy-site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write # pushes the gh-pages branch
+
+concurrency:
+  group: gh-pages-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-site:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Stage shell and OpenVEX files
+        run: |
+          set -euo pipefail
+          mkdir -p site/vex
+          cp -r .github/gh-pages/. site/
+          cp -r vex/. site/vex/ 2>/dev/null || true
+
+      # Replaces the shell and the OpenVEX files, so files removed from the
+      # repository disappear from the site, and keeps the paths owned by
+      # update-cve-status.yml (cve-data/ and pr-preview/).
+      - name: Publish shell to gh-pages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "$url" gh-pages >/dev/null; then
+            git clone -q --depth 1 --branch gh-pages "$url" gh-pages
+          else
+            git init -q -b gh-pages gh-pages
+            git -C gh-pages remote add origin "$url"
+          fi
+          cd gh-pages
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name cve-data ! -name pr-preview \
+            -exec rm -rf {} +
+          cp -r ../site/. .
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to publish"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Update site from ${GITHUB_SHA::7}"
+          git push origin HEAD:gh-pages
