@@ -30,7 +30,8 @@ public class VectorFieldDefinitionResolver implements FieldDefinitionResolver {
     Stream<FieldPath> namespacePath =
         this.definition.getIndexNamespace().map(IndexNamespaceDefinition::path).stream();
     return Stream.concat(fieldPaths, namespacePath)
-        .anyMatch(configuredPath -> configuredPath.getPathHierarchy().contains(path));
+        .anyMatch(configuredPath -> configuredPath.getPathHierarchy().contains(path))
+        || this.definition.getStoredSource().isPathToStored(path);
   }
 
   public IndexCapabilities getIndexCapabilities() {

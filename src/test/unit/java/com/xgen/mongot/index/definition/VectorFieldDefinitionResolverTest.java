@@ -82,6 +82,59 @@ public class VectorFieldDefinitionResolverTest {
   }
 
   @Test
+  public void testIsUsed_storedSourcePaths() {
+    var definition =
+        VectorIndexDefinitionBuilder.builder()
+            .indexId(new ObjectId())
+            .name("test")
+            .database("db")
+            .lastObservedCollectionName("col")
+            .collectionUuid(UUID.randomUUID())
+            .numPartitions(1)
+            .withEuclideanVectorField("embedding", 4)
+            .withFilterPath("category")
+            .storedSource(
+                StoredSourceDefinition.create(
+                    StoredSourceDefinition.Mode.INCLUSION, List.of("title", "meta.color")))
+            .build();
+
+    var resolver = new VectorFieldDefinitionResolver(definition, IndexFormatVersion.CURRENT);
+
+    // Stored paths, their ancestors and descendants are used: a change there alters the stored
+    // copy returned by returnStoredSource.
+    Assert.assertTrue(resolver.isUsed(FieldPath.parse("title")));
+    Assert.assertTrue(resolver.isUsed(FieldPath.parse("meta")));
+    Assert.assertTrue(resolver.isUsed(FieldPath.parse("meta.color")));
+    Assert.assertTrue(resolver.isUsed(FieldPath.parse("meta.color.code")));
+
+    Assert.assertTrue(resolver.isUsed(FieldPath.parse("embedding")));
+    Assert.assertTrue(resolver.isUsed(FieldPath.parse("category")));
+
+    Assert.assertFalse(resolver.isUsed(FieldPath.parse("meta.size")));
+    Assert.assertFalse(resolver.isUsed(FieldPath.parse("viewCount")));
+  }
+
+  @Test
+  public void testIsUsed_defaultStoredSourceDoesNotAddPaths() {
+    var definition =
+        VectorIndexDefinitionBuilder.builder()
+            .indexId(new ObjectId())
+            .name("test")
+            .database("db")
+            .lastObservedCollectionName("col")
+            .collectionUuid(UUID.randomUUID())
+            .numPartitions(1)
+            .withEuclideanVectorField("embedding", 4)
+            .withFilterPath("category")
+            .build();
+
+    var resolver = new VectorFieldDefinitionResolver(definition, IndexFormatVersion.CURRENT);
+
+    Assert.assertFalse(resolver.isUsed(FieldPath.parse("title")));
+    Assert.assertFalse(resolver.isUsed(FieldPath.parse("viewCount")));
+  }
+
+  @Test
   public void testIsIndexed() {
     var definition =
         VectorIndexDefinitionBuilder.builder()

@@ -125,6 +125,95 @@ public class ChangeStreamsTest {
     }
 
     @Test
+    public void vectorStoredSource_updatedIncludedField_applies() {
+      IndexDefinition definition =
+          createVectorDefinitionWithStoredSource(
+              StoredSourceDefinition.Mode.INCLUSION, List.of("title", "rating"));
+      var description =
+          new UpdateDescription(
+              Collections.emptyList(), new BsonDocument("rating", new BsonInt32(5)));
+
+      assertAppliesToDefinition(description, definition);
+    }
+
+    @Test
+    public void vectorStoredSource_removedIncludedField_applies() {
+      IndexDefinition definition =
+          createVectorDefinitionWithStoredSource(
+              StoredSourceDefinition.Mode.INCLUSION, List.of("title", "rating"));
+      var description = new UpdateDescription(List.of("rating"), new BsonDocument());
+
+      assertAppliesToDefinition(description, definition);
+    }
+
+    @Test
+    public void vectorStoredSource_ancestorOfIncludedFieldReplaced_applies() {
+      IndexDefinition definition =
+          createVectorDefinitionWithStoredSource(
+              StoredSourceDefinition.Mode.INCLUSION, List.of("meta.color"));
+      var description =
+          new UpdateDescription(
+              Collections.emptyList(),
+              new BsonDocument("meta", new BsonDocument("color", new BsonString("red"))));
+
+      assertAppliesToDefinition(description, definition);
+    }
+
+    @Test
+    public void vectorStoredSource_descendantOfIncludedFieldUpdated_applies() {
+      IndexDefinition definition =
+          createVectorDefinitionWithStoredSource(
+              StoredSourceDefinition.Mode.INCLUSION, List.of("meta.color"));
+      var description =
+          new UpdateDescription(
+              Collections.emptyList(), new BsonDocument("meta.color.code", new BsonString("#f00")));
+
+      assertAppliesToDefinition(description, definition);
+    }
+
+    @Test
+    public void vectorStoredSource_unrelatedUpdate_doesNotApply() {
+      IndexDefinition definition =
+          createVectorDefinitionWithStoredSource(
+              StoredSourceDefinition.Mode.INCLUSION, List.of("title", "rating"));
+      var description =
+          new UpdateDescription(
+              Collections.emptyList(), new BsonDocument("viewCount", new BsonInt32(42)));
+
+      assertDoesNotApplyToDefinition(description, definition);
+    }
+
+    @Test
+    public void vectorStoredSource_exclusionMode_nonExcludedFieldApplies() {
+      IndexDefinition definition =
+          createVectorDefinitionWithStoredSource(
+              StoredSourceDefinition.Mode.EXCLUSION, List.of("internal"));
+
+      assertAppliesToDefinition(
+          new UpdateDescription(
+              Collections.emptyList(), new BsonDocument("rating", new BsonInt32(5))),
+          definition);
+      assertDoesNotApplyToDefinition(
+          new UpdateDescription(
+              Collections.emptyList(), new BsonDocument("internal", new BsonString("x"))),
+          definition);
+    }
+
+    @Test
+    public void vectorWithoutStoredSource_unindexedUpdate_doesNotApply() {
+      IndexDefinition definition =
+          VectorIndexDefinitionBuilder.builder()
+              .withEuclideanVectorField("embedding", 4)
+              .withFilterPath("category")
+              .build();
+      var description =
+          new UpdateDescription(
+              Collections.emptyList(), new BsonDocument("rating", new BsonInt32(5)));
+
+      assertDoesNotApplyToDefinition(description, definition);
+    }
+
+    @Test
     public void searchAutoEmbedPath_staticExactUpdate_applies() {
       SearchIndexDefinition definition =
           createSearchAutoEmbedDefinition(false, FieldPath.parse("content.body"));
@@ -674,6 +763,15 @@ public class ChangeStreamsTest {
           .withEuclideanVectorField("embedding", 4)
           .withFilterPath("category")
           .indexNamespace(path)
+          .build();
+    }
+
+    private static IndexDefinition createVectorDefinitionWithStoredSource(
+        StoredSourceDefinition.Mode mode, List<String> dotSeparatedPaths) {
+      return VectorIndexDefinitionBuilder.builder()
+          .withEuclideanVectorField("embedding", 4)
+          .withFilterPath("category")
+          .storedSource(StoredSourceDefinition.create(mode, dotSeparatedPaths))
           .build();
     }
 
